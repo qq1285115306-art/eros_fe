@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:archive_async/archive_async.dart';
 import 'package:eros_fe/common/global.dart';
@@ -477,6 +478,32 @@ class LocalArchiveController extends GetxController {
 
   static const String _coverDirName = 'local_archive_covers';
 
+  /// Width the cached cover is downscaled to. The card shows it 90pt wide, so
+  /// this is already 2x for high density screens.
+  static const int _coverMaxWidth = 180;
+
+  /// Decodes [bytes] and re-encodes it as a small PNG.
+  ///
+  /// Returns null when the image cannot be decoded, so the caller can fall back
+  /// to storing the original bytes.
+  Future<Uint8List?> _downscaleCover(Uint8List bytes) async {
+    ui.Codec? codec;
+    try {
+      codec = await ui.instantiateImageCodec(bytes, targetWidth: _coverMaxWidth);
+      final ui.FrameInfo frame = await codec.getNextFrame();
+      final ui.Image image = frame.image;
+      final ByteData? data = await image.toByteData(
+        format: ui.ImageByteFormat.png,
+      );
+      image.dispose();
+      return data?.buffer.asUint8List();
+    } catch (_) {
+      return null;
+    } finally {
+      codec?.dispose();
+    }
+  }
+
   /// One in-flight/completed cover extraction per archive path.
   final Map<String, Future<String?>> _coverFutures = {};
 
@@ -602,16 +629,20 @@ class LocalArchiveController extends GetxController {
           return null;
         }
 
-        String ext = p.extension(first.name).toLowerCase().replaceFirst('.', '');
-        if (ext.isEmpty) {
-          ext = 'jpg';
-        }
+        // Store a downscaled copy: the raw first page is several hundred KB per
+        // archive, which adds up to hundreds of MB of cache for a large library.
+        // The card only shows the image 90pt wide, so ~180px is plenty.
+        final Uint8List? shrunk = await _downscaleCover(content);
+        final Uint8List payload = shrunk ?? content;
+        final String ext = shrunk != null
+            ? 'png'
+            : p.extension(first.name).toLowerCase().replaceFirst('.', '');
 
         final File outFile = File(
-          p.join(outDir, '${gid}_$archiveSize.$ext'),
+          p.join(outDir, '${gid}_$archiveSize.${ext.isEmpty ? 'jpg' : ext}'),
         );
         await outFile.create(recursive: true);
-        await outFile.writeAsBytes(content, flush: true);
+        await outFile.writeAsBytes(payload, flush: true);
         return outFile.path;
       } finally {
         try {

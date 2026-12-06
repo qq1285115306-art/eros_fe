@@ -17,6 +17,7 @@ import 'package:eros_fe/pages/gallery/controller/gallery_page_state.dart';
 import 'package:eros_fe/pages/image_view/common.dart';
 import 'package:eros_fe/pages/image_view/view/view_widget.dart';
 import 'package:eros_fe/store/archive_async.dart';
+import 'package:eros_fe/utils/archive_page_cache.dart';
 import 'package:eros_fe/utils/orientation_helper.dart';
 import 'package:eros_fe/utils/saf_helper.dart';
 import 'package:eros_fe/widget/liquid_glass_popup.dart';
@@ -418,6 +419,9 @@ class ViewExtController extends GetxController {
     final fileData = await file.getContent();
     await outFile.create(recursive: true);
     await outFile.writeAsBytes(fileData as Uint8List);
+    // Keep the extracted-page cache bounded; otherwise reading many archives
+    // copies the whole library into app storage.
+    ArchivePageCache.notePageWritten(gid);
     return outFile;
   }
 
