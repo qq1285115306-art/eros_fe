@@ -148,6 +148,7 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
     VoidCallback onTap,
   ) {
     final CupertinoThemeData theme = CupertinoTheme.of(context);
+    final Color accent = theme.primaryColor;
     return GestureDetector(
       onTap: onTap,
       child: Container(
@@ -156,20 +157,29 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
         alignment: Alignment.center,
         decoration: BoxDecoration(
           color: selected
-              ? theme.primaryColor.withOpacity(0.16)
+              ? accent.withOpacity(0.16)
               : ehTheme.palette.fill.resolveFrom(context),
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(10),
         ),
-        child: Text(
-          label,
-          maxLines: 1,
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
-            color: selected
-                ? theme.primaryColor
-                : ehTheme.palette.text2.resolveFrom(context),
-          ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (selected) ...<Widget>[
+              Icon(CupertinoIcons.checkmark, size: 13, color: accent),
+              const SizedBox(width: 4),
+            ],
+            Text(
+              label,
+              maxLines: 1,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+                color: selected
+                    ? accent
+                    : ehTheme.palette.text2.resolveFrom(context),
+              ),
+            ),
+          ],
         ),
       ),
     );
