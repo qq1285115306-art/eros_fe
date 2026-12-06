@@ -83,6 +83,63 @@ int naturalCompareEntryNames(String a, String b) {
   return aParts.length - bParts.length;
 }
 
+/// Converts an Android SAF tree/document URI into a real filesystem path.
+///
+/// `FilePicker.platform.getDirectoryPath()` returns a `content://` tree URI on
+/// Android when the picker goes through the Storage Access Framework, e.g.
+///
+///   content://com.android.externalstorage.documents/tree/primary%3Aerobook
+///
+/// `Directory(uri).list()` cannot read that, so the scanner would silently find
+/// nothing. The app holds MANAGE_EXTERNAL_STORAGE, so mapping the URI back to
+/// shared storage is enough and keeps a single code path for real paths.
+///
+/// Returns null when the URI does not denote local shared storage (for example a
+/// cloud provider), letting the caller report that the folder is unusable.
+String? safUriToFilePath(String uriOrPath) {
+  final String value = uriOrPath.trim();
+  if (value.isEmpty) {
+    return null;
+  }
+  if (!value.startsWith('content://')) {
+    return value;
+  }
+
+  final int treeIndex = value.indexOf('/tree/');
+  final int documentIndex = value.indexOf('/document/');
+  final int start = treeIndex >= 0
+      ? treeIndex + '/tree/'.length
+      : documentIndex >= 0
+      ? documentIndex + '/document/'.length
+      : -1;
+  if (start < 0) {
+    return null;
+  }
+
+  String decoded;
+  try {
+    decoded = Uri.decodeComponent(value.substring(start));
+  } on Object {
+    return null;
+  }
+
+  final int colon = decoded.indexOf(':');
+  if (colon <= 0) {
+    return null;
+  }
+
+  final String volume = decoded.substring(0, colon);
+  String relative = decoded.substring(colon + 1).replaceAll('\\', '/');
+  while (relative.startsWith('/')) {
+    relative = relative.substring(1);
+  }
+
+  final String root = volume == 'primary'
+      ? '/storage/emulated/0'
+      : '/storage/$volume';
+  return relative.isEmpty ? root : '$root/$relative';
+}
+
 /// Stable, collision-resistant id for a local archive path.
 ///
 /// The reader keys its per-archive state (temp extraction directory, archive

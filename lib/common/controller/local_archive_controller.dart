@@ -179,10 +179,19 @@ class LocalArchiveController extends GetxController {
   /// Asks for a directory and scans it for archives.
   Future<void> addScanDirectory() async {
     try {
-      final String? dir = await FilePicker.platform.getDirectoryPath();
-      if (dir == null || dir.isEmpty) {
+      final String? picked = await FilePicker.platform.getDirectoryPath();
+      if (picked == null || picked.isEmpty) {
         return;
       }
+
+      // On Android the SAF picker returns a content:// tree URI, which cannot be
+      // listed as a Directory. Map it back to shared storage first.
+      final String? dir = safUriToFilePath(picked);
+      if (dir == null) {
+        showToast('无法访问该目录（可能不是本地存储）');
+        return;
+      }
+
       if (!scanDirs.contains(dir)) {
         scanDirs.add(dir);
         await _persist();
@@ -217,7 +226,12 @@ class LocalArchiveController extends GetxController {
     scanning.value = true;
     try {
       final List<LocalArchiveRecord> found = <LocalArchiveRecord>[];
-      for (final String dir in scanDirs.toList()) {
+      for (final String stored in scanDirs.toList()) {
+        final String? dir = safUriToFilePath(stored);
+        if (dir == null) {
+          logger.w('unsupported scan dir: $stored');
+          continue;
+        }
         final Directory root = Directory(dir);
         if (!await root.exists()) {
           logger.w('scan dir missing: $dir');
@@ -320,13 +334,14 @@ class LocalArchiveController extends GetxController {
   }
 
   Future<String?> _extractCover(String archivePath) async {
+    final String filePath = safUriToFilePath(archivePath) ?? archivePath;
     try {
-      final File archive = File(archivePath);
+      final File archive = File(filePath);
       if (!await archive.exists()) {
         return null;
       }
       final int archiveSize = await archive.length();
-      final String gid = localArchiveGid(archivePath);
+      final String gid = localArchiveGid(filePath);
       final String outDir = p.join(Global.tempPath, _coverDirName);
 
       /// Reuse a previously extracted cover. The file name carries the archive
@@ -341,7 +356,7 @@ class LocalArchiveController extends GetxController {
       }
 
       final ({AsyncArchive asyncArchive, AsyncInputStream asyncInputStream})
-      opened = await readAsyncArchive(archivePath);
+      opened = await readAsyncArchive(filePath);
       try {
         final List<AsyncArchiveFile> pages = filterArchiveImageEntries(
           opened.asyncArchive.files,
@@ -399,11 +414,16 @@ class LocalArchiveController extends GetxController {
     if (opening.value) {
       return;
     }
+
+    // Picked files can arrive as a content:// URI on Android; the archive reader
+    // needs a real file path.
+    final String filePath = safUriToFilePath(archivePath) ?? archivePath;
+
     opening.value = true;
 
     ({AsyncArchive asyncArchive, AsyncInputStream asyncInputStream})? opened;
     try {
-      final File file = File(archivePath);
+      final File file = File(filePath);
       if (!await file.exists()) {
         showToast('文件已不存在，已从列表移除');
         archives.removeWhere((LocalArchiveRecord r) => r.path == archivePath);
@@ -411,7 +431,7 @@ class LocalArchiveController extends GetxController {
         return;
       }
 
-      opened = await readAsyncArchive(archivePath);
+      opened = await readAsyncArchive(filePath);
       final List<AsyncArchiveFile> pages = filterArchiveImageEntries(
         opened.asyncArchive.files,
       );
@@ -424,11 +444,13 @@ class LocalArchiveController extends GetxController {
       // Remember the archive (and its real page count) before opening, so the
       // list is already correct if the app is killed while reading.
       final LocalArchiveRecord record = LocalArchiveRecord(
-        path: archivePath,
-        title: p.basename(archivePath),
+        path: filePath,
+        title: p.basename(filePath),
         pageCount: pages.length,
       );
-      archives.removeWhere((LocalArchiveRecord r) => r.path == archivePath);
+      archives.removeWhere(
+        (LocalArchiveRecord r) => r.path == archivePath || r.path == filePath,
+      );
       archives.insert(0, record);
       if (archives.length > _maxRecents) {
         archives.removeRange(_maxRecents, archives.length);
@@ -438,8 +460,8 @@ class LocalArchiveController extends GetxController {
       await NavigatorUtil.goGalleryViewPageLocalArchive(
         0,
         pages,
-        localArchiveGid(archivePath),
-        sourcePath: archivePath,
+        localArchiveGid(filePath),
+        sourcePath: filePath,
       );
     } catch (e, s) {
       logger.e(
