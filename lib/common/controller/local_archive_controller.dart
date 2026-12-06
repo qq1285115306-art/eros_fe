@@ -19,6 +19,7 @@ class LocalArchiveRecord {
     required this.path,
     required this.title,
     this.pageCount = 0,
+    this.group = '',
   });
 
   /// Absolute path of the archive on disk.
@@ -30,16 +31,26 @@ class LocalArchiveRecord {
   /// Number of image pages, 0 until the archive has been opened once.
   final int pageCount;
 
-  LocalArchiveRecord copyWith({int? pageCount}) => LocalArchiveRecord(
-    path: path,
-    title: title,
-    pageCount: pageCount ?? this.pageCount,
-  );
+  /// First-level folder this archive lives in, relative to the scan root.
+  ///
+  /// Empty when the archive sits directly in the scanned directory. Used by the
+  /// local tab's folder filter so magazines and doujinshi kept in separate
+  /// subfolders can be browsed apart.
+  final String group;
+
+  LocalArchiveRecord copyWith({int? pageCount, String? group}) =>
+      LocalArchiveRecord(
+        path: path,
+        title: title,
+        pageCount: pageCount ?? this.pageCount,
+        group: group ?? this.group,
+      );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'path': path,
     'title': title,
     'pageCount': pageCount,
+    'group': group,
   };
 
   static LocalArchiveRecord? fromJson(Object? json) {
@@ -58,6 +69,7 @@ class LocalArchiveRecord {
       pageCount: json['pageCount'] is num
           ? (json['pageCount'] as num).toInt()
           : 0,
+      group: json['group'] is String ? json['group'] as String : '',
     );
   }
 }
@@ -72,6 +84,7 @@ class LocalArchiveRecord {
 class LocalArchiveController extends GetxController {
   static const String _recentsKey = 'local_archive_recents_v1';
   static const String _scanDirsKey = 'local_archive_scan_dirs_v1';
+  static const String _selectedGroupKey = 'local_archive_selected_group_v1';
   static const int _maxRecents = 200;
   static const int _maxScanDepth = 3;
 
@@ -88,6 +101,46 @@ class LocalArchiveController extends GetxController {
 
   /// True while a directory scan is running.
   final RxBool scanning = false.obs;
+
+  /// Selected first-level folder filter; empty means "all local comics".
+  final RxString selectedGroup = ''.obs;
+
+  /// First-level folders that currently contain at least one archive, sorted.
+  List<String> get groups {
+    final Set<String> unique = <String>{
+      for (final LocalArchiveRecord record in archives)
+        if (record.group.isNotEmpty) record.group,
+    };
+    return unique.toList()
+      ..sort((String a, String b) => naturalCompareEntryNames(a, b));
+  }
+
+  /// Archives after applying [selectedGroup].
+  List<LocalArchiveRecord> get visibleArchives {
+    final String group = selectedGroup.value;
+    if (group.isEmpty) {
+      return archives;
+    }
+    return archives
+        .where((LocalArchiveRecord record) => record.group == group)
+        .toList();
+  }
+
+  void selectGroup(String group) {
+    if (selectedGroup.value == group) {
+      return;
+    }
+    selectedGroup.value = group;
+    _persistSelectedGroup();
+  }
+
+  Future<void> _persistSelectedGroup() async {
+    try {
+      await hiveHelper.setString(_selectedGroupKey, selectedGroup.value);
+    } catch (e, s) {
+      logger.e('persist selected group failed', error: e, stackTrace: s);
+    }
+  }
 
   @override
   void onInit() {
@@ -131,6 +184,10 @@ class LocalArchiveController extends GetxController {
             decoded.whereType<String>().where((String d) => d.isNotEmpty),
           );
         }
+      }
+      final String? rawSelected = hiveHelper.getString(_selectedGroupKey);
+      if (rawSelected != null) {
+        selectedGroup.value = rawSelected;
       }
     } catch (e, s) {
       logger.e('restore local archives failed', error: e, stackTrace: s);
@@ -237,7 +294,7 @@ class LocalArchiveController extends GetxController {
           logger.w('scan dir missing: $dir');
           continue;
         }
-        await _collectArchives(root, found, 0);
+        await _collectArchives(dir, root, found, 0);
       }
 
       if (found.isEmpty) {
@@ -247,6 +304,15 @@ class LocalArchiveController extends GetxController {
       } else {
         _merge(found);
         await _persist();
+
+        /// Drop a filter whose folder disappeared, otherwise the list would look
+        /// empty after a rescan.
+        if (selectedGroup.value.isNotEmpty &&
+            !groups.contains(selectedGroup.value)) {
+          selectedGroup.value = '';
+          await _persistSelectedGroup();
+        }
+
         if (!silent) {
           showToast('找到 ${found.length} 个压缩包');
         }
@@ -261,8 +327,14 @@ class LocalArchiveController extends GetxController {
     }
   }
 
+  /// Walks [directory] recursively and appends every archive it finds.
+  ///
+  /// [rootPath] is the scan root the current file is under; the first path
+  /// segment relative to it becomes the record's [LocalArchiveRecord.group], so
+  /// the UI can offer a per-subfolder filter.
   Future<void> _collectArchives(
-    Directory dir,
+    String rootPath,
+    Directory directory,
     List<LocalArchiveRecord> out,
     int depth,
   ) async {
@@ -270,24 +342,36 @@ class LocalArchiveController extends GetxController {
       return;
     }
     try {
-      await for (final FileSystemEntity entity in dir.list(followLinks: false)) {
+      await for (final FileSystemEntity entity in directory.list(
+        followLinks: false,
+      )) {
         if (entity is Directory) {
-          await _collectArchives(entity, out, depth + 1);
+          await _collectArchives(rootPath, entity, out, depth + 1);
         } else if (entity is File) {
           final String lower = entity.path.toLowerCase();
-          if (_archiveExtensions.any(lower.endsWith)) {
-            out.add(
-              LocalArchiveRecord(
-                path: entity.path,
-                title: p.basename(entity.path),
-              ),
-            );
+          if (!_archiveExtensions.any(lower.endsWith)) {
+            continue;
           }
+          out.add(
+            LocalArchiveRecord(
+              path: entity.path,
+              title: p.basename(entity.path),
+              group: _groupOf(rootPath, entity.path),
+            ),
+          );
         }
       }
     } on FileSystemException catch (e) {
-      logger.w('skip unreadable directory $dir', error: e);
+      logger.w('skip unreadable directory $directory', error: e);
     }
+  }
+
+  /// First path segment of [filePath] relative to [rootPath], or '' when the
+  /// file sits directly in the root.
+  String _groupOf(String rootPath, String filePath) {
+    final String relative = p.relative(filePath, from: rootPath);
+    final List<String> parts = p.split(relative);
+    return parts.length > 1 ? parts.first : '';
   }
 
   /// Adds [incoming] entries, keeping existing ones (and their known page
@@ -297,7 +381,13 @@ class LocalArchiveController extends GetxController {
       for (final LocalArchiveRecord r in archives) r.path: r,
     };
     for (final LocalArchiveRecord r in incoming) {
-      byPath[r.path] ??= r;
+      final LocalArchiveRecord? existing = byPath[r.path];
+
+      /// Keep the previously discovered page count, but always adopt the freshly
+      /// scanned group (records saved before the folder filter existed have none).
+      byPath[r.path] = existing == null
+          ? r
+          : existing.copyWith(group: r.group);
     }
     final List<LocalArchiveRecord> merged = byPath.values.toList()
       ..sort(
@@ -443,10 +533,19 @@ class LocalArchiveController extends GetxController {
 
       // Remember the archive (and its real page count) before opening, so the
       // list is already correct if the app is killed while reading.
+      String previousGroup = '';
+      for (final LocalArchiveRecord existing in archives) {
+        if (existing.path == archivePath || existing.path == filePath) {
+          previousGroup = existing.group;
+          break;
+        }
+      }
+
       final LocalArchiveRecord record = LocalArchiveRecord(
         path: filePath,
         title: p.basename(filePath),
         pageCount: pages.length,
+        group: previousGroup,
       );
       archives.removeWhere(
         (LocalArchiveRecord r) => r.path == archivePath || r.path == filePath,

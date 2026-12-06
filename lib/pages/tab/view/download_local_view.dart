@@ -76,10 +76,12 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
           bottom: mediaPadding.bottom,
         ),
         child: Obx(() {
-          final List<LocalArchiveRecord> items = controller.archives.toList();
+          final List<LocalArchiveRecord> items = controller.visibleArchives;
           return CustomScrollView(
             controller: widget.scrollController,
             slivers: <Widget>[
+              if (controller.groups.isNotEmpty)
+                SliverToBoxAdapter(child: _buildGroupChips(context)),
               if (controller.opening.value)
                 const SliverToBoxAdapter(
                   child: Padding(
@@ -110,8 +112,72 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
     );
   }
 
+  /// Folder filter row: "全部" plus one chip per first-level subfolder of the
+  /// scanned directories, so magazines and doujinshi kept apart on disk can be
+  /// browsed separately.
+  Widget _buildGroupChips(BuildContext context) {
+    final String selected = controller.selectedGroup.value;
+    return SizedBox(
+      height: 42,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+        children: <Widget>[
+          _buildGroupChip(
+            context,
+            '全部',
+            selected.isEmpty,
+            () => controller.selectGroup(''),
+          ),
+          for (final String group in controller.groups)
+            _buildGroupChip(
+              context,
+              group,
+              selected == group,
+              () => controller.selectGroup(group),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGroupChip(
+    BuildContext context,
+    String label,
+    bool selected,
+    VoidCallback onTap,
+  ) {
+    final CupertinoThemeData theme = CupertinoTheme.of(context);
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        margin: const EdgeInsets.only(right: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected
+              ? theme.primaryColor.withOpacity(0.16)
+              : ehTheme.palette.fill.resolveFrom(context),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+            color: selected
+                ? theme.primaryColor
+                : ehTheme.palette.text2.resolveFrom(context),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildEmpty(BuildContext context) {
     final CupertinoThemeData theme = CupertinoTheme.of(context);
+    final String group = controller.selectedGroup.value;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(32),
@@ -125,22 +191,24 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
             ),
             const SizedBox(height: 12),
             Text(
-              '还没有本地压缩包',
+              group.isEmpty ? '还没有本地压缩包' : '「$group」下没有压缩包',
               style: TextStyle(
                 fontSize: 15,
                 color: theme.textTheme.textStyle.color,
               ),
             ),
-            const SizedBox(height: 6),
-            const Text(
-              '点右上角菜单打开 zip / cbz，\n或者选择一个文件夹批量扫描',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 12,
-                color: CupertinoColors.systemGrey,
-                height: 1.5,
+            if (group.isEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              const Text(
+                '点右上角菜单打开 zip / cbz，\n或者选择一个文件夹批量扫描',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: CupertinoColors.systemGrey,
+                  height: 1.5,
+                ),
               ),
-            ),
+            ],
           ],
         ),
       ),
