@@ -92,7 +92,13 @@ class LocalArchiveController extends GetxController {
   static const int _autoRescanIntervalMs = 10 * 60 * 1000;
 
   int _lastScanMillis = 0;
-  static const int _maxRecents = 200;
+  /// Upper bound on how many archive records are kept.
+  ///
+  /// This list is no longer just "recently opened files" — a scan can index a
+  /// whole library, so the cap has to be far above typical library sizes.
+  /// Truncating it silently dropped every archive sorting after the first N,
+  /// which made whole magazines disappear from the folder filters.
+  static const int _maxRecents = 5000;
   static const int _maxScanDepth = 3;
 
   static const Set<String> _archiveExtensions = <String>{'.zip', '.cbz'};
