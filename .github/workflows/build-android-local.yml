@@ -1,0 +1,136 @@
+name: Build Android APK
+
+# Android-only build for this fork. Compiles a signed release APK without
+# needing a local Flutter/Android toolchain, so the app can be built from a
+# browser and installed with `adb install -r` (the signing key below is stable,
+# so upgrades keep app data).
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'feature/**'
+
+concurrency:
+  group: eros-android-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    env:
+      # Pinned by the repo's own release workflow / .fvmrc.
+      FLUTTER_VERSION: '3.47.1'
+      # Emit a single arm64 APK instead of per-ABI splits (smaller CI output and
+      # simpler to install).
+      ANDROID_ONLY_ARM64: 'true'
+      KEY_ALIAS: upload
+      KEY_PASSWORD: jhentai-local-zip
+      KEYSTORE_PASSWORD: jhentai-local-zip
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Some files are stored git-crypt encrypted and a fork has no decryption
+      # key, so they arrive as binary blobs that Dart cannot parse
+      # ("Unable to decode bytes as UTF-8" on lib/config/config.dart).
+      # The upstream release workflow handles this the same way: substitute the
+      # committed sample and synthesise a placeholder Firebase config, which is
+      # enough for the Android build to proceed.
+      - name: Prepare secretless fork config
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp lib/config/config.dart.sample lib/config/config.dart
+          echo "--- lib/config/config.dart ---"
+          cat lib/config/config.dart
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          config = {
+              "project_info": {"project_number": "123456789012", "project_id": "fork-ci-placeholder"},
+              "client": [{
+                  "client_info": {
+                      "mobilesdk_app_id": "1:123456789012:android:0000000000000000",
+                      "android_client_info": {"package_name": "com.honjow.fehviewer"}
+                  },
+                  "api_key": [{"current_key": "placeholder-not-a-real-api-key"}]
+              }],
+              "configuration_version": "1"
+          }
+          Path("android/app/google-services.json").write_text(json.dumps(config))
+          PY
+          echo "--- android/app/google-services.json created ---"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+          cache: gradle
+
+      # The keystore is a repository secret holding a base64 PKCS12 file.
+      # Keeping it out of the repo means nobody else can produce an APK that
+      # Android treats as an upgrade of this app.
+      #
+      # android/app/build.gradle reads the KEYSTORE / KEY_ALIAS / KEY_PASSWORD /
+      # KEYSTORE_PASSWORD environment variables, and needs an absolute path
+      # because Gradle resolves relative storeFile values against android/app/.
+      - name: Restore release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.JHENTAI_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::secret JHENTAI_KEYSTORE_B64 is missing or empty"
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/upload-keystore.p12"
+          echo "KEYSTORE=$RUNNER_TEMP/upload-keystore.p12" >> "$GITHUB_ENV"
+          ls -la "$RUNNER_TEMP/upload-keystore.p12"
+          keytool -list -keystore "$RUNNER_TEMP/upload-keystore.p12" \
+            -storepass "$KEYSTORE_PASSWORD" -storetype PKCS12 -alias upload 2>/dev/null \
+            | grep -E 'Alias|entry' || true
+          keytool -list -v -keystore "$RUNNER_TEMP/upload-keystore.p12" \
+            -storepass "$KEYSTORE_PASSWORD" -storetype PKCS12 -alias upload 2>/dev/null \
+            | grep -E 'SHA256|Valid' || true
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          cache: true
+
+      - name: Flutter version
+        run: flutter --version
+
+      - name: Flutter pub get
+        run: |
+          git config --global core.longpaths true
+          flutter pub get
+
+      # Non-blocking: reports analyzer problems in the log without hiding the
+      # compiled APK if only infos/warnings are present.
+      - name: Flutter analyze (non-blocking)
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Verify signature
+        run: |
+          APK_DIR=build/app/outputs/flutter-apk
+          ls -la "$APK_DIR"
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | tail -1)
+          echo "--- signing certificate (identical on every run) ---"
+          "$APKSIGNER" verify --print-certs "$APK_DIR/app-release.apk" \
+            | grep -Ei 'SHA-256|DN' || true
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eros-fe-local-archive-apk
+          path: build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14

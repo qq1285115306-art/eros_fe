@@ -1,0 +1,295 @@
+import 'dart:math' as math;
+
+import 'package:eros_fe/common/controller/local_archive_controller.dart';
+import 'package:eros_fe/common/service/theme_service.dart';
+import 'package:eros_fe/const/eh_palette.dart';
+import 'package:eros_fe/pages/item/download_archiver_item.dart'
+    show kCardRadius;
+import 'package:eros_fe/pages/item/download_gallery_item.dart'
+    show DownloadItemCoverImage;
+import 'package:eros_fe/utils/logger.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:get/get.dart';
+
+/// Label of the local-archives tab.
+///
+/// Kept out of the generated l10n table on purpose: adding a key there means
+/// regenerating `lib/generated/l10n.dart` with the Flutter toolchain, which this
+/// fork's CI does not do. Two languages cover the tab adequately.
+String localArchiveTabLabel(BuildContext context) {
+  final String code = Localizations.localeOf(context).languageCode;
+  if (code == 'zh') {
+    return '本地';
+  }
+  if (code == 'ja') {
+    return 'ローカル';
+  }
+  return 'Local';
+}
+
+/// Third tab of the download page: local `.zip` / `.cbz` comics.
+///
+/// It does not download anything — it opens archives that already sit on the
+/// device. Pages are read straight out of the archive by the existing reader,
+/// so nothing is unpacked up front.
+///
+/// There is no in-page toolbar: the actions live in the page's top-right menu
+/// (see `_showLocalArchiveMenu` in download_page.dart) so this tab keeps the same
+/// chrome as the gallery tab.
+///
+/// Cards deliberately mirror [DownloadGalleryItem] (same height, margins,
+/// radius, 90pt cover and typography) so the local tab is visually identical to
+/// the download gallery list.
+class DownloadLocalView extends StatefulWidget {
+  const DownloadLocalView({super.key, this.scrollController});
+
+  final ScrollController? scrollController;
+
+  @override
+  State<DownloadLocalView> createState() => _DownloadLocalViewState();
+}
+
+class _DownloadLocalViewState extends State<DownloadLocalView>
+    with AutomaticKeepAliveClientMixin {
+  LocalArchiveController get controller => Get.find<LocalArchiveController>();
+
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+
+    // The download page puts the chrome + segmented rail offset into the
+    // subtree's MediaQuery padding (see DownloadNativeScaffold), so it has to be
+    // applied explicitly here: SafeArea(top: false) alone would let content draw
+    // underneath the title row and the rail.
+    final EdgeInsets mediaPadding = MediaQuery.paddingOf(context);
+
+    return SafeArea(
+      key: const PageStorageKey<String>('download-local-list'),
+      top: false,
+      bottom: false,
+      child: Padding(
+        padding: EdgeInsets.only(
+          top: mediaPadding.top,
+          bottom: mediaPadding.bottom,
+        ),
+        child: Obx(() {
+          final List<LocalArchiveRecord> items = controller.archives.toList();
+          return CustomScrollView(
+            controller: widget.scrollController,
+            slivers: <Widget>[
+              if (controller.opening.value)
+                const SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Center(
+                      child: CupertinoActivityIndicator(radius: 8),
+                    ),
+                  ),
+                ),
+              if (items.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: _buildEmpty(context),
+                )
+              else
+                SliverList(
+                  delegate: SliverChildBuilderDelegate((
+                    BuildContext context,
+                    int index,
+                  ) {
+                    return _buildCard(context, items[index]);
+                  }, childCount: items.length),
+                ),
+            ],
+          );
+        }),
+      ),
+    );
+  }
+
+  Widget _buildEmpty(BuildContext context) {
+    final CupertinoThemeData theme = CupertinoTheme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              CupertinoIcons.archivebox,
+              size: 44,
+              color: CupertinoColors.systemGrey.withOpacity(0.7),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              '还没有本地压缩包',
+              style: TextStyle(
+                fontSize: 15,
+                color: theme.textTheme.textStyle.color,
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              '点右上角菜单打开 zip / cbz，\n或者选择一个文件夹批量扫描',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12,
+                color: CupertinoColors.systemGrey,
+                height: 1.5,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Archive card — same geometry as [DownloadGalleryItem]'s card layout
+  // ---------------------------------------------------------------------------
+
+  Widget _buildCard(BuildContext context, LocalArchiveRecord record) {
+    final double cardHeight =
+        120 * math.max(1, MediaQuery.textScalerOf(context).scale(13) / 13);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: controller.opening.value
+          ? null
+          : () => _handle(context, () => controller.open(record)),
+      onLongPress: () =>
+          _confirm(context, '从列表移除「${record.title}」？\n（不会删除文件）', () async {
+            await controller.removeArchive(record);
+          }),
+      child: Container(
+        padding: const EdgeInsets.only(right: 10),
+        margin: const EdgeInsets.fromLTRB(10, 5, 10, 10),
+        decoration: BoxDecoration(
+          boxShadow: ehTheme.isDarkMode ? null : EhPalette.lightCardShadows,
+          color: ehTheme.itemBackgroundColor,
+          borderRadius: BorderRadius.circular(kCardRadius),
+        ),
+        height: cardHeight,
+        child: Row(
+          children: <Widget>[
+            Column(
+              children: <Widget>[
+                Expanded(child: _buildCover(context, record)),
+              ],
+            ),
+            Expanded(child: _buildCardInfo(context, record)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCover(BuildContext context, LocalArchiveRecord record) {
+    return FutureBuilder<String?>(
+      future: controller.coverFor(record.path),
+      builder: (BuildContext context, AsyncSnapshot<String?> snapshot) {
+        final String? coverPath = snapshot.data;
+        if (coverPath == null) {
+          return _buildCoverPlaceholder(context);
+        }
+        return DownloadItemCoverImage(filePath: coverPath, cardType: true);
+      },
+    );
+  }
+
+  /// Mirrors the cover placeholder of the download gallery list.
+  Widget _buildCoverPlaceholder(BuildContext context) {
+    return Container(
+      width: 90,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: ehTheme.palette.fill.resolveFrom(context),
+        borderRadius: const BorderRadius.only(
+          topLeft: Radius.circular(kCardRadius),
+          bottomLeft: Radius.circular(kCardRadius),
+        ),
+      ),
+      child: Icon(
+        CupertinoIcons.photo,
+        color: ehTheme.palette.text2.resolveFrom(context),
+      ),
+    );
+  }
+
+  Widget _buildCardInfo(BuildContext context, LocalArchiveRecord record) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Text(
+              record.title,
+              softWrap: true,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 13, height: 1.2),
+            ),
+          ),
+          const Spacer(),
+          Text(
+            record.pageCount > 0 ? '${record.pageCount} 页' : '未打开',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              color: ehTheme.palette.text2.resolveFrom(context),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+
+  Future<void> _handle(
+    BuildContext context,
+    Future<void> Function() action,
+  ) async {
+    try {
+      await action();
+    } catch (e, s) {
+      logger.e('local archive action failed', error: e, stackTrace: s);
+    }
+  }
+
+  Future<void> _confirm(
+    BuildContext context,
+    String message,
+    Future<void> Function() onConfirm,
+  ) async {
+    final bool? ok = await showCupertinoDialog<bool>(
+      context: context,
+      builder: (BuildContext context) => CupertinoAlertDialog(
+        content: Text(message),
+        actions: <Widget>[
+          CupertinoDialogAction(
+            isDefaultAction: true,
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          CupertinoDialogAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await onConfirm();
+    }
+  }
+}
