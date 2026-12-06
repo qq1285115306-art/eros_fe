@@ -86,7 +86,7 @@ class LocalArchiveController extends GetxController {
   static const String _recentsKey = 'local_archive_recents_v1';
   static const String _scanDirsKey = 'local_archive_scan_dirs_v1';
   static const String _selectedGroupKey = 'local_archive_selected_group_v1';
-  static const String _lastScanKey = 'local_archive_last_scan_v1';
+  static const String _lastScanKey = 'local_archive_last_scan_v2';
 
   /// Minimum gap between automatic re-scans of remembered directories.
   static const int _autoRescanIntervalMs = 10 * 60 * 1000;
@@ -413,12 +413,18 @@ class LocalArchiveController extends GetxController {
     }
   }
 
-  /// First path segment of [filePath] relative to [rootPath], or '' when the
-  /// file sits directly in the root.
+  /// Directory of [filePath] relative to [rootPath], used as the filter group.
+  ///
+  /// Returns '' when the archive sits directly in the scan root. Every segment is
+  /// kept, so `beast/2012-2014` and `快乐天/2012-2014` remain separate filters
+  /// instead of collapsing into one year-range label.
   String _groupOf(String rootPath, String filePath) {
     final String relative = p.relative(filePath, from: rootPath);
-    final List<String> parts = p.split(relative);
-    return parts.length > 1 ? parts.first : '';
+    final String dir = p.dirname(relative);
+    if (dir.isEmpty || dir == '.' || dir == '/') {
+      return '';
+    }
+    return dir.replaceAll('\\', '/');
   }
 
   /// Adds [incoming] entries, keeping existing ones (and their known page

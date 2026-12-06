@@ -27,6 +27,37 @@ String localArchiveTabLabel(BuildContext context) {
   return 'Local';
 }
 
+/// Pins the folder filter row so it stays reachable while the archive list
+/// scrolls; without this, scrolling down hides the only way to change filters.
+class _GroupChipHeader extends SliverPersistentHeaderDelegate {
+  const _GroupChipHeader({required this.child, required this.background});
+
+  final Widget child;
+  final Color background;
+
+  static const double _height = 42;
+
+  @override
+  double get minExtent => _height;
+
+  @override
+  double get maxExtent => _height;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) {
+    return ColoredBox(color: background, child: child);
+  }
+
+  @override
+  bool shouldRebuild(covariant _GroupChipHeader oldDelegate) {
+    return oldDelegate.child != child || oldDelegate.background != background;
+  }
+}
+
 /// Third tab of the download page: local `.zip` / `.cbz` comics.
 ///
 /// It does not download anything — it opens archives that already sit on the
@@ -81,7 +112,14 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
             controller: widget.scrollController,
             slivers: <Widget>[
               if (controller.groups.isNotEmpty)
-                SliverToBoxAdapter(child: _buildGroupChips(context)),
+                SliverPersistentHeader(
+                  pinned: true,
+                  delegate: _GroupChipHeader(
+                    background:
+                        CupertinoTheme.of(context).scaffoldBackgroundColor,
+                    child: _buildGroupChips(context),
+                  ),
+                ),
               if (controller.opening.value)
                 const SliverToBoxAdapter(
                   child: Padding(

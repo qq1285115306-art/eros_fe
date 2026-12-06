@@ -138,6 +138,10 @@ class _DownloadTabState extends State<DownloadTab> {
     final pages = PageView(
       key: const PageStorageKey<String>('download-pages'),
       controller: pageController,
+      // The local tab has a horizontally scrolling folder-filter row; letting the
+      // PageView claim horizontal drags made that row impossible to scroll past
+      // the first few folders. Tabs are switched by the segmented control instead.
+      physics: const NeverScrollableScrollPhysics(),
       children: viewList,
       onPageChanged: (index) {
         setState(() {
