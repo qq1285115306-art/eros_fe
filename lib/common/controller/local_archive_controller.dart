@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -85,6 +86,12 @@ class LocalArchiveController extends GetxController {
   static const String _recentsKey = 'local_archive_recents_v1';
   static const String _scanDirsKey = 'local_archive_scan_dirs_v1';
   static const String _selectedGroupKey = 'local_archive_selected_group_v1';
+  static const String _lastScanKey = 'local_archive_last_scan_v1';
+
+  /// Minimum gap between automatic re-scans of remembered directories.
+  static const int _autoRescanIntervalMs = 10 * 60 * 1000;
+
+  int _lastScanMillis = 0;
   static const int _maxRecents = 200;
   static const int _maxScanDepth = 3;
 
@@ -105,14 +112,31 @@ class LocalArchiveController extends GetxController {
   /// Selected first-level folder filter; empty means "all local comics".
   final RxString selectedGroup = ''.obs;
 
+  /// Bumped whenever [archives] changes, so derived views can be memoised.
+  int _dataVersion = 0;
+  int _groupsVersion = -1;
+  List<String> _groupsCache = const <String>[];
+
+  void _markArchivesChanged() {
+    _dataVersion++;
+  }
+
   /// First-level folders that currently contain at least one archive, sorted.
+  ///
+  /// Memoised because the list is read during every build of the filter row; with
+  /// hundreds of archives re-sorting on each frame is wasted work.
   List<String> get groups {
+    if (_groupsVersion == _dataVersion) {
+      return _groupsCache;
+    }
     final Set<String> unique = <String>{
       for (final LocalArchiveRecord record in archives)
         if (record.group.isNotEmpty) record.group,
     };
-    return unique.toList()
+    _groupsCache = unique.toList()
       ..sort((String a, String b) => naturalCompareEntryNames(a, b));
+    _groupsVersion = _dataVersion;
+    return _groupsCache;
   }
 
   /// Archives after applying [selectedGroup].
@@ -150,8 +174,14 @@ class LocalArchiveController extends GetxController {
     /// Re-scan remembered directories in the background once the controller is
     /// first used, so archives added to a scanned folder show up without the
     /// user having to re-add the directory. Silent: an empty scan is normal.
+    ///
+    /// Throttled because a large library (hundreds of archives) makes the walk
+    /// noticeable, and the result rarely changes between launches.
     if (scanDirs.isNotEmpty) {
-      Future<void>.microtask(() => rescan(silent: true));
+      final int nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (nowMs - _lastScanMillis > _autoRescanIntervalMs) {
+        Future<void>.microtask(() => rescan(silent: true));
+      }
     }
   }
 
@@ -173,6 +203,7 @@ class LocalArchiveController extends GetxController {
             }
           }
           archives.assignAll(restored);
+          _markArchivesChanged();
         }
       }
 
@@ -188,6 +219,12 @@ class LocalArchiveController extends GetxController {
       final String? rawSelected = hiveHelper.getString(_selectedGroupKey);
       if (rawSelected != null) {
         selectedGroup.value = rawSelected;
+      }
+
+      final String? rawLastScan = hiveHelper.getString(_lastScanKey);
+      final int? parsedLastScan = int.tryParse(rawLastScan ?? '');
+      if (parsedLastScan != null) {
+        _lastScanMillis = parsedLastScan;
       }
     } catch (e, s) {
       logger.e('restore local archives failed', error: e, stackTrace: s);
@@ -324,6 +361,16 @@ class LocalArchiveController extends GetxController {
       }
     } finally {
       scanning.value = false;
+      _lastScanMillis = DateTime.now().millisecondsSinceEpoch;
+      unawaited(_persistLastScan());
+    }
+  }
+
+  Future<void> _persistLastScan() async {
+    try {
+      await hiveHelper.setString(_lastScanKey, '$_lastScanMillis');
+    } catch (e) {
+      logger.w('persist last scan failed', error: e);
     }
   }
 
@@ -395,10 +442,12 @@ class LocalArchiveController extends GetxController {
             naturalCompareEntryNames(a.title, b.title),
       );
     archives.assignAll(merged.take(_maxRecents));
+    _markArchivesChanged();
   }
 
   Future<void> removeArchive(LocalArchiveRecord record) async {
     archives.removeWhere((LocalArchiveRecord r) => r.path == record.path);
+    _markArchivesChanged();
     await _persist();
   }
 
@@ -411,16 +460,51 @@ class LocalArchiveController extends GetxController {
   /// One in-flight/completed cover extraction per archive path.
   final Map<String, Future<String?>> _coverFutures = {};
 
+  /// Requests waiting for a free extraction slot.
+  final List<_CoverRequest> _coverQueue = <_CoverRequest>[];
+
+  int _activeCoverLoads = 0;
+
+  /// Extracting a cover opens a whole archive. A fast scroll can ask for dozens
+  /// at once, and letting them all run floods storage I/O and stalls frames, so
+  /// they are funnelled through a few workers instead.
+  static const int _maxConcurrentCoverLoads = 3;
+
   /// Returns a temp file containing the archive's first page, used as its cover.
   ///
-  /// Extraction is lazy (rows only ask when they are built) and memoised both in
-  /// memory and on disk, so scrolling a long scanned list never decompresses the
-  /// same cover twice.
+  /// Extraction is lazy (rows only ask when they are built), memoised both in
+  /// memory and on disk, and rate limited, so scrolling a library of hundreds of
+  /// archives stays responsive while covers fill in progressively.
   Future<String?> coverFor(String archivePath) {
-    return _coverFutures.putIfAbsent(
-      archivePath,
-      () => _extractCover(archivePath),
-    );
+    return _coverFutures.putIfAbsent(archivePath, () {
+      final Completer<String?> completer = Completer<String?>();
+      _coverQueue.add(_CoverRequest(archivePath, completer));
+      _pumpCoverQueue();
+      return completer.future;
+    });
+  }
+
+  void _pumpCoverQueue() {
+    while (_activeCoverLoads < _maxConcurrentCoverLoads &&
+        _coverQueue.isNotEmpty) {
+      final _CoverRequest request = _coverQueue.removeAt(0);
+      _activeCoverLoads++;
+      _extractCover(request.path).then(
+        (String? value) {
+          if (!request.completer.isCompleted) {
+            request.completer.complete(value);
+          }
+        },
+        onError: (Object _) {
+          if (!request.completer.isCompleted) {
+            request.completer.complete(null);
+          }
+        },
+      ).whenComplete(() {
+        _activeCoverLoads--;
+        _pumpCoverQueue();
+      });
+    }
   }
 
   Future<String?> _extractCover(String archivePath) async {
@@ -517,6 +601,7 @@ class LocalArchiveController extends GetxController {
       if (!await file.exists()) {
         showToast('文件已不存在，已从列表移除');
         archives.removeWhere((LocalArchiveRecord r) => r.path == archivePath);
+        _markArchivesChanged();
         await _persist();
         return;
       }
@@ -553,6 +638,7 @@ class LocalArchiveController extends GetxController {
       archives.insert(0, record);
       if (archives.length > _maxRecents) {
         archives.removeRange(_maxRecents, archives.length);
+        _markArchivesChanged();
       }
       await _persist();
 
@@ -582,4 +668,12 @@ class LocalArchiveController extends GetxController {
       opening.value = false;
     }
   }
+}
+
+/// A queued cover extraction: the archive path plus the future its caller awaits.
+class _CoverRequest {
+  _CoverRequest(this.path, this.completer);
+
+  final String path;
+  final Completer<String?> completer;
 }

@@ -103,7 +103,11 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
                     int index,
                   ) {
                     return _buildCard(context, items[index]);
-                  }, childCount: items.length),
+                  },
+                      childCount: items.length,
+                      // Hundreds of rows: keep-alives would retain every row ever
+                      // built and each carries an image, so let them be recycled.
+                      addAutomaticKeepAlives: false),
                 ),
             ],
           );
