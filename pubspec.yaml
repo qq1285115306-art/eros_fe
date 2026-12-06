@@ -2,7 +2,7 @@ name: eros_fe
 description: An unofficial e-hentai app
 
 publish_to: 'none'
-version: 1.12.2+608
+version: 1.12.2+609
 environment:
   sdk: '>=3.13.0 <4.0.0'
   flutter: '>=3.47.0'

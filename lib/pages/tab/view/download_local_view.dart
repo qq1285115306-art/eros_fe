@@ -154,9 +154,8 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
     );
   }
 
-  /// Folder filter row: "全部" plus one chip per first-level subfolder of the
-  /// scanned directories, so magazines and doujinshi kept apart on disk can be
-  /// browsed separately.
+  /// Folder filter row: "全部" plus one chip per subfolder of the scanned
+  /// directories, so magazines and their year ranges can be browsed apart.
   Widget _buildGroupChips(BuildContext context) {
     final String selected = controller.selectedGroup.value;
     return SizedBox(
@@ -177,6 +176,24 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
               group,
               selected == group,
               () => controller.selectGroup(group),
+            ),
+          if (controller.warmingCovers.value)
+            Padding(
+              padding: const EdgeInsets.only(left: 4, right: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  const CupertinoActivityIndicator(radius: 6),
+                  const SizedBox(width: 6),
+                  Text(
+                    '生成封面中',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: CupertinoColors.systemGrey.resolveFrom(context),
+                    ),
+                  ),
+                ],
+              ),
             ),
         ],
       ),

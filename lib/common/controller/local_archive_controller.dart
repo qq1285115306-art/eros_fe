@@ -181,6 +181,10 @@ class LocalArchiveController extends GetxController {
       final int nowMs = DateTime.now().millisecondsSinceEpoch;
       if (nowMs - _lastScanMillis > _autoRescanIntervalMs) {
         Future<void>.microtask(() => rescan(silent: true));
+      } else if (archives.isNotEmpty) {
+        // Fresh enough, but covers may still be missing (first run after an
+        // upgrade, or a previous warm-up was interrupted).
+        unawaited(warmCovers());
       }
     }
   }
@@ -341,6 +345,10 @@ class LocalArchiveController extends GetxController {
       } else {
         _merge(found);
         await _persist();
+
+        // Front-load cover extraction: the scan is a good moment to spend a few
+        // seconds once, instead of stuttering on every later scroll.
+        unawaited(warmCovers());
 
         /// Drop a filter whose folder disappeared, otherwise the list would look
         /// empty after a rescan.
@@ -510,6 +518,43 @@ class LocalArchiveController extends GetxController {
         _activeCoverLoads--;
         _pumpCoverQueue();
       });
+    }
+  }
+
+  bool _warmingCovers = false;
+
+  /// True while covers are being generated after a scan; the UI can show that
+  /// the stutter is expected and temporary.
+  final RxBool warmingCovers = false.obs;
+
+  /// Extracts the cover of every known archive in the background.
+  ///
+  /// Opening a zip to grab its first page costs a few dozen milliseconds; doing
+  /// that lazily while the user scrolls a library of hundreds of archives makes
+  /// the list stutter. Warming right after a scan front-loads that work (slower
+  /// scan, smooth browsing) and the disk cache makes later launches instant.
+  Future<void> warmCovers() async {
+    if (_warmingCovers) {
+      return;
+    }
+    _warmingCovers = true;
+    warmingCovers.value = true;
+    final List<String> paths = archives
+        .map((LocalArchiveRecord r) => r.path)
+        .toList();
+    try {
+      for (final String path in paths) {
+        if (_coverFutures.containsKey(path)) {
+          continue;
+        }
+        await coverFor(path);
+      }
+      logger.i('local archive covers warmed: ${paths.length}');
+    } catch (e, s) {
+      logger.w('warm covers failed', error: e, stackTrace: s);
+    } finally {
+      _warmingCovers = false;
+      warmingCovers.value = false;
     }
   }
 
