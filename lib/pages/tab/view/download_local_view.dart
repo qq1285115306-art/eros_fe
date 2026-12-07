@@ -164,6 +164,13 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
         children: <Widget>[
+          if (controller.selectedTag.value.isNotEmpty)
+            _buildGroupChip(
+              context,
+              '标签：${controller.selectedTag.value} ✕',
+              true,
+              () => controller.selectTag(''),
+            ),
           _buildGroupChip(
             context,
             '全部',
@@ -297,10 +304,7 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
       onTap: controller.opening.value
           ? null
           : () => _handle(context, () => controller.open(record)),
-      onLongPress: () =>
-          _confirm(context, '从列表移除「${record.title}」？\n（不会删除文件）', () async {
-            await controller.removeArchive(record);
-          }),
+      onLongPress: () => _showCardActions(context, record),
       child: Container(
         padding: const EdgeInsets.only(right: 10),
         margin: const EdgeInsets.fromLTRB(10, 5, 10, 10),
@@ -335,6 +339,179 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
         return DownloadItemCoverImage(filePath: coverPath, cardType: true);
       },
     );
+  }
+
+  /// Long-press menu for a card: tagging and removing from the list.
+  Future<void> _showCardActions(
+    BuildContext context,
+    LocalArchiveRecord record,
+  ) async {
+    await showCupertinoModalPopup<void>(
+      context: context,
+      builder: (BuildContext popupContext) => CupertinoActionSheet(
+        title: Text(
+          record.title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: <Widget>[
+          CupertinoActionSheetAction(
+            onPressed: () {
+              Navigator.of(popupContext).pop();
+              _showTagEditor(context, record);
+            },
+            child: Text(
+              record.tags.isEmpty ? '添加标签' : '编辑标签（${record.tags.join('、')}）',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          CupertinoActionSheetAction(
+            isDestructiveAction: true,
+            onPressed: () {
+              Navigator.of(popupContext).pop();
+              _confirm(
+                context,
+                '从列表移除「${record.title}」？\n（不会删除文件）',
+                () async => controller.removeArchive(record),
+              );
+            },
+            child: const Text('从列表移除'),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          isDefaultAction: true,
+          onPressed: () => Navigator.of(popupContext).pop(),
+          child: const Text('取消'),
+        ),
+      ),
+    );
+  }
+
+  /// Bottom sheet that edits the tags of one archive.
+  Future<void> _showTagEditor(
+    BuildContext context,
+    LocalArchiveRecord record,
+  ) async {
+    final TextEditingController textController = TextEditingController();
+    final Set<String> selected = <String>{...record.tags};
+    final List<String> known = <String>{
+      ...controller.allTags,
+      ...record.tags,
+    }.toList()..sort();
+
+    void submit(BuildContext dialogContext, StateSetter setState) {
+      final String raw = textController.text.trim();
+      if (raw.isEmpty) {
+        return;
+      }
+      setState(() {
+        selected.add(raw);
+        textController.clear();
+      });
+    }
+
+    await showCupertinoModalPopup<void>(
+      context: context,
+      builder: (BuildContext sheetContext) {
+        return StatefulBuilder(
+          builder: (BuildContext dialogContext, StateSetter setState) {
+            final List<String> options = <String>{
+              ...known,
+              ...selected,
+            }.toList()..sort();
+            return Container(
+              height: 460,
+              color: CupertinoTheme.of(dialogContext).scaffoldBackgroundColor,
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  children: <Widget>[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                      child: Row(
+                        children: <Widget>[
+                          CupertinoButton(
+                            padding: EdgeInsets.zero,
+                            onPressed: () =>
+                                Navigator.of(dialogContext).pop(),
+                            child: const Text('取消'),
+                          ),
+                          const Expanded(
+                            child: Text(
+                              '标签',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          CupertinoButton(
+                            padding: EdgeInsets.zero,
+                            onPressed: () async {
+                              final List<String> next = selected.toList();
+                              Navigator.of(dialogContext).pop();
+                              await controller.setTags(record, next);
+                            },
+                            child: const Text('保存'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: CupertinoTextField(
+                        controller: textController,
+                        placeholder: '输入新标签，回车添加',
+                        clearButtonMode: OverlayVisibilityMode.editing,
+                        onSubmitted: (String _) => submit(dialogContext, setState),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: options.isEmpty
+                          ? const Center(
+                              child: Text(
+                                '还没有标签',
+                                style: TextStyle(
+                                  color: CupertinoColors.systemGrey,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            )
+                          : ListView(
+                              children: <Widget>[
+                                for (final String tag in options)
+                                  CupertinoListTile(
+                                    title: Text(tag),
+                                    onTap: () => setState(() {
+                                      if (selected.contains(tag)) {
+                                        selected.remove(tag);
+                                      } else {
+                                        selected.add(tag);
+                                      }
+                                    }),
+                                    trailing: Icon(
+                                      selected.contains(tag)
+                                          ? CupertinoIcons.checkmark_alt
+                                          : CupertinoIcons.add,
+                                      color: selected.contains(tag)
+                                          ? CupertinoTheme.of(
+                                              dialogContext,
+                                            ).primaryColor
+                                          : CupertinoColors.systemGrey3,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+    textController.dispose();
   }
 
   /// Mirrors the cover placeholder of the download gallery list.

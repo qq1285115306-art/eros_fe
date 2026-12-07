@@ -364,6 +364,99 @@ class _DownloadTabState extends State<DownloadTab> {
               },
               child: const Text('重新扫描文件夹'),
             ),
+          CupertinoActionSheetAction(
+            onPressed: () {
+              Navigator.of(popupContext).pop();
+              _showLocalSortSheet(localController, pageContext);
+            },
+            child: Text(
+              '排序方式：${localController.sortMode.value.label}',
+            ),
+          ),
+          if (localController.allTags.isNotEmpty)
+            CupertinoActionSheetAction(
+              onPressed: () {
+                Navigator.of(popupContext).pop();
+                _showLocalTagFilterSheet(localController, pageContext);
+              },
+              child: Text(
+                localController.selectedTag.value.isEmpty
+                    ? '标签筛选'
+                    : '标签筛选：${localController.selectedTag.value}',
+              ),
+            ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          isDefaultAction: true,
+          onPressed: () => Navigator.of(popupContext).pop(),
+          child: const Text('取消'),
+        ),
+      ),
+    );
+  }
+
+  /// Sort-order picker for the local tab.
+  Future<void> _showLocalSortSheet(
+    LocalArchiveController localController,
+    BuildContext pageContext,
+  ) async {
+    await showCupertinoModalPopup<void>(
+      context: pageContext,
+      builder: (BuildContext popupContext) => CupertinoActionSheet(
+        title: const Text('排序方式'),
+        actions: <Widget>[
+          for (final LocalArchiveSort sort in LocalArchiveSort.values)
+            CupertinoActionSheetAction(
+              onPressed: () {
+                Navigator.of(popupContext).pop();
+                localController.setSortMode(sort);
+              },
+              child: Text(
+                sort == localController.sortMode.value
+                    ? '✓ ${sort.label}'
+                    : sort.label,
+              ),
+            ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          isDefaultAction: true,
+          onPressed: () => Navigator.of(popupContext).pop(),
+          child: const Text('取消'),
+        ),
+      ),
+    );
+  }
+
+  /// Tag filter picker for the local tab.
+  Future<void> _showLocalTagFilterSheet(
+    LocalArchiveController localController,
+    BuildContext pageContext,
+  ) async {
+    final List<String> tags = localController.allTags;
+    await showCupertinoModalPopup<void>(
+      context: pageContext,
+      builder: (BuildContext popupContext) => CupertinoActionSheet(
+        title: const Text('标签筛选'),
+        actions: <Widget>[
+          CupertinoActionSheetAction(
+            onPressed: () {
+              Navigator.of(popupContext).pop();
+              localController.selectTag('');
+            },
+            child: Text(
+              localController.selectedTag.value.isEmpty ? '✓ 全部标签' : '全部标签',
+            ),
+          ),
+          for (final String tag in tags)
+            CupertinoActionSheetAction(
+              onPressed: () {
+                Navigator.of(popupContext).pop();
+                localController.selectTag(tag);
+              },
+              child: Text(
+                tag == localController.selectedTag.value ? '✓ $tag' : tag,
+              ),
+            ),
         ],
         cancelButton: CupertinoActionSheetAction(
           isDefaultAction: true,

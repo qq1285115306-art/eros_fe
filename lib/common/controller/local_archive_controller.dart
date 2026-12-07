@@ -5,7 +5,9 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:archive_async/archive_async.dart';
+import 'package:eros_fe/common/controller/gallerycache_controller.dart';
 import 'package:eros_fe/common/global.dart';
+import 'package:eros_fe/models/base/eh_models.dart';
 import 'package:eros_fe/route/navigator_util.dart';
 import 'package:eros_fe/store/archive_async.dart';
 import 'package:eros_fe/utils/archive_entry_utils.dart';
@@ -15,6 +17,31 @@ import 'package:file_picker/file_picker.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart' as p;
 
+/// Sort orders offered for the local archive list.
+enum LocalArchiveSort {
+  nameAsc('名称 A→Z'),
+  nameDesc('名称 Z→A'),
+  sizeDesc('大小 大→小'),
+  sizeAsc('大小 小→大'),
+  timeDesc('时间 新→旧'),
+  timeAsc('时间 旧→新');
+
+  const LocalArchiveSort(this.label);
+
+  final String label;
+
+  static LocalArchiveSort fromName(Object? value) {
+    if (value is String) {
+      for (final LocalArchiveSort sort in LocalArchiveSort.values) {
+        if (sort.name == value) {
+          return sort;
+        }
+      }
+    }
+    return LocalArchiveSort.nameAsc;
+  }
+}
+
 /// One `.zip` / `.cbz` file that the user can open from the download page.
 class LocalArchiveRecord {
   const LocalArchiveRecord({
@@ -22,6 +49,9 @@ class LocalArchiveRecord {
     required this.title,
     this.pageCount = 0,
     this.group = '',
+    this.bytes = 0,
+    this.modifiedMillis = 0,
+    this.tags = const <String>[],
   });
 
   /// Absolute path of the archive on disk.
@@ -33,26 +63,46 @@ class LocalArchiveRecord {
   /// Number of image pages, 0 until the archive has been opened once.
   final int pageCount;
 
-  /// First-level folder this archive lives in, relative to the scan root.
+  /// Folder this archive lives in, relative to the scan root.
   ///
   /// Empty when the archive sits directly in the scanned directory. Used by the
   /// local tab's folder filter so magazines and doujinshi kept in separate
   /// subfolders can be browsed apart.
   final String group;
 
-  LocalArchiveRecord copyWith({int? pageCount, String? group}) =>
-      LocalArchiveRecord(
-        path: path,
-        title: title,
-        pageCount: pageCount ?? this.pageCount,
-        group: group ?? this.group,
-      );
+  /// File size in bytes, used by the size sort orders.
+  final int bytes;
+
+  /// Last modified time in epoch milliseconds, used by the time sort orders.
+  final int modifiedMillis;
+
+  /// User-defined labels for this archive.
+  final List<String> tags;
+
+  LocalArchiveRecord copyWith({
+    int? pageCount,
+    String? group,
+    int? bytes,
+    int? modifiedMillis,
+    List<String>? tags,
+  }) => LocalArchiveRecord(
+    path: path,
+    title: title,
+    pageCount: pageCount ?? this.pageCount,
+    group: group ?? this.group,
+    bytes: bytes ?? this.bytes,
+    modifiedMillis: modifiedMillis ?? this.modifiedMillis,
+    tags: tags ?? this.tags,
+  );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'path': path,
     'title': title,
     'pageCount': pageCount,
     'group': group,
+    'bytes': bytes,
+    'modifiedMillis': modifiedMillis,
+    'tags': tags,
   };
 
   static LocalArchiveRecord? fromJson(Object? json) {
@@ -63,6 +113,7 @@ class LocalArchiveRecord {
     if (rawPath is! String || rawPath.isEmpty) {
       return null;
     }
+    final Object? rawTags = json['tags'];
     return LocalArchiveRecord(
       path: rawPath,
       title: json['title'] is String
@@ -72,6 +123,13 @@ class LocalArchiveRecord {
           ? (json['pageCount'] as num).toInt()
           : 0,
       group: json['group'] is String ? json['group'] as String : '',
+      bytes: json['bytes'] is num ? (json['bytes'] as num).toInt() : 0,
+      modifiedMillis: json['modifiedMillis'] is num
+          ? (json['modifiedMillis'] as num).toInt()
+          : 0,
+      tags: rawTags is List
+          ? rawTags.whereType<String>().toList(growable: false)
+          : const <String>[],
     );
   }
 }
@@ -87,6 +145,8 @@ class LocalArchiveController extends GetxController {
   static const String _recentsKey = 'local_archive_recents_v1';
   static const String _scanDirsKey = 'local_archive_scan_dirs_v1';
   static const String _selectedGroupKey = 'local_archive_selected_group_v1';
+  static const String _selectedTagKey = 'local_archive_selected_tag_v1';
+  static const String _sortKey = 'local_archive_sort_v1';
   static const String _lastScanKey = 'local_archive_last_scan_v2';
 
   /// Minimum gap between automatic re-scans of remembered directories.
@@ -116,19 +176,27 @@ class LocalArchiveController extends GetxController {
   /// True while a directory scan is running.
   final RxBool scanning = false.obs;
 
-  /// Selected first-level folder filter; empty means "all local comics".
+  /// Selected folder filter; empty means "all local comics".
   final RxString selectedGroup = ''.obs;
+
+  /// Selected tag filter; empty means no tag filtering.
+  final RxString selectedTag = ''.obs;
+
+  /// Current sort order of the list.
+  final Rx<LocalArchiveSort> sortMode = LocalArchiveSort.nameAsc.obs;
 
   /// Bumped whenever [archives] changes, so derived views can be memoised.
   int _dataVersion = 0;
   int _groupsVersion = -1;
   List<String> _groupsCache = const <String>[];
+  int _tagsVersion = -1;
+  List<String> _tagsCache = const <String>[];
 
   void _markArchivesChanged() {
     _dataVersion++;
   }
 
-  /// First-level folders that currently contain at least one archive, sorted.
+  /// Folders that currently contain at least one archive, sorted.
   ///
   /// Memoised because the list is read during every build of the filter row; with
   /// hundreds of archives re-sorting on each frame is wasted work.
@@ -146,15 +214,48 @@ class LocalArchiveController extends GetxController {
     return _groupsCache;
   }
 
-  /// Archives after applying [selectedGroup].
+  /// Every tag in use, sorted alphabetically.
+  List<String> get allTags {
+    if (_tagsVersion == _dataVersion) {
+      return _tagsCache;
+    }
+    final Set<String> unique = <String>{
+      for (final LocalArchiveRecord record in archives) ...record.tags,
+    };
+    _tagsCache = unique.toList()..sort();
+    _tagsVersion = _dataVersion;
+    return _tagsCache;
+  }
+
+  /// Archives after applying the folder filter, the tag filter and the sort order.
   List<LocalArchiveRecord> get visibleArchives {
     final String group = selectedGroup.value;
-    if (group.isEmpty) {
-      return archives;
+    final String tag = selectedTag.value;
+    final List<LocalArchiveRecord> result = <LocalArchiveRecord>[
+      for (final LocalArchiveRecord record in archives)
+        if ((group.isEmpty || record.group == group) &&
+            (tag.isEmpty || record.tags.contains(tag)))
+          record,
+    ];
+    result.sort(_compareRecords);
+    return result;
+  }
+
+  int _compareRecords(LocalArchiveRecord a, LocalArchiveRecord b) {
+    switch (sortMode.value) {
+      case LocalArchiveSort.nameAsc:
+        return naturalCompareEntryNames(a.title, b.title);
+      case LocalArchiveSort.nameDesc:
+        return naturalCompareEntryNames(b.title, a.title);
+      case LocalArchiveSort.sizeDesc:
+        return b.bytes.compareTo(a.bytes);
+      case LocalArchiveSort.sizeAsc:
+        return a.bytes.compareTo(b.bytes);
+      case LocalArchiveSort.timeDesc:
+        return b.modifiedMillis.compareTo(a.modifiedMillis);
+      case LocalArchiveSort.timeAsc:
+        return a.modifiedMillis.compareTo(b.modifiedMillis);
     }
-    return archives
-        .where((LocalArchiveRecord record) => record.group == group)
-        .toList();
   }
 
   void selectGroup(String group) {
@@ -163,6 +264,47 @@ class LocalArchiveController extends GetxController {
     }
     selectedGroup.value = group;
     _persistSelectedGroup();
+  }
+
+  void selectTag(String tag) {
+    if (selectedTag.value == tag) {
+      return;
+    }
+    selectedTag.value = tag;
+    unawaited(_persistSetting(_selectedTagKey, tag));
+  }
+
+  void setSortMode(LocalArchiveSort sort) {
+    if (sortMode.value == sort) {
+      return;
+    }
+    sortMode.value = sort;
+    unawaited(_persistSetting(_sortKey, sort.name));
+  }
+
+  /// Replaces the tags of [record].
+  Future<void> setTags(LocalArchiveRecord record, List<String> tags) async {
+    final List<String> cleaned = <String>{
+      for (final String tag in tags)
+        if (tag.trim().isNotEmpty) tag.trim(),
+    }.toList()..sort();
+    final int index = archives.indexWhere(
+      (LocalArchiveRecord r) => r.path == record.path,
+    );
+    if (index < 0) {
+      return;
+    }
+    archives[index] = archives[index].copyWith(tags: cleaned);
+    _markArchivesChanged();
+    await _persist();
+  }
+
+  Future<void> _persistSetting(String key, String value) async {
+    try {
+      await hiveHelper.setString(key, value);
+    } catch (e, s) {
+      logger.e('persist $key failed', error: e, stackTrace: s);
+    }
   }
 
   Future<void> _persistSelectedGroup() async {
@@ -230,6 +372,16 @@ class LocalArchiveController extends GetxController {
       final String? rawSelected = hiveHelper.getString(_selectedGroupKey);
       if (rawSelected != null) {
         selectedGroup.value = rawSelected;
+      }
+
+      final String? rawTag = hiveHelper.getString(_selectedTagKey);
+      if (rawTag != null) {
+        selectedTag.value = rawTag;
+      }
+
+      final String? rawSort = hiveHelper.getString(_sortKey);
+      if (rawSort != null) {
+        sortMode.value = LocalArchiveSort.fromName(rawSort);
       }
 
       final String? rawLastScan = hiveHelper.getString(_lastScanKey);
@@ -414,11 +566,14 @@ class LocalArchiveController extends GetxController {
           if (!_archiveExtensions.any(lower.endsWith)) {
             continue;
           }
+          final FileStat stat = entity.statSync();
           out.add(
             LocalArchiveRecord(
               path: entity.path,
               title: p.basename(entity.path),
               group: _groupOf(rootPath, entity.path),
+              bytes: stat.size,
+              modifiedMillis: stat.modified.millisecondsSinceEpoch,
             ),
           );
         }
@@ -451,11 +606,15 @@ class LocalArchiveController extends GetxController {
     for (final LocalArchiveRecord r in incoming) {
       final LocalArchiveRecord? existing = byPath[r.path];
 
-      /// Keep the previously discovered page count, but always adopt the freshly
-      /// scanned group (records saved before the folder filter existed have none).
+      /// Keep the previously discovered page count and the user's tags, but
+      /// always adopt fresh scan data (group, size, mtime).
       byPath[r.path] = existing == null
           ? r
-          : existing.copyWith(group: r.group);
+          : existing.copyWith(
+              group: r.group,
+              bytes: r.bytes,
+              modifiedMillis: r.modifiedMillis,
+            );
     }
     final List<LocalArchiveRecord> merged = byPath.values.toList()
       ..sort(
@@ -705,35 +864,60 @@ class LocalArchiveController extends GetxController {
       }
 
       // Remember the archive (and its real page count) before opening, so the
-      // list is already correct if the app is killed while reading.
-      String previousGroup = '';
-      for (final LocalArchiveRecord existing in archives) {
-        if (existing.path == archivePath || existing.path == filePath) {
-          previousGroup = existing.group;
-          break;
-        }
-      }
+      // list is already correct if the app is killed while reading. Position in
+      // the list is no longer "most recently read first": the user picks a sort
+      // order instead, so the record is updated in place.
+      final int existingIndex = archives.indexWhere(
+        (LocalArchiveRecord r) =>
+            r.path == archivePath || r.path == filePath,
+      );
+      final LocalArchiveRecord? previous = existingIndex >= 0
+          ? archives[existingIndex]
+          : null;
 
       final LocalArchiveRecord record = LocalArchiveRecord(
         path: filePath,
         title: p.basename(filePath),
         pageCount: pages.length,
-        group: previousGroup,
+        group: previous?.group ?? '',
+        bytes: previous?.bytes ?? await File(filePath).length(),
+        modifiedMillis:
+            previous?.modifiedMillis ??
+            (await File(filePath).stat()).modified.millisecondsSinceEpoch,
+        tags: previous?.tags ?? const <String>[],
       );
-      archives.removeWhere(
-        (LocalArchiveRecord r) => r.path == archivePath || r.path == filePath,
-      );
-      archives.insert(0, record);
+      if (existingIndex >= 0) {
+        archives[existingIndex] = record;
+      } else {
+        archives.add(record);
+      }
+      _markArchivesChanged();
       if (archives.length > _maxRecents) {
         archives.removeRange(_maxRecents, archives.length);
-        _markArchivesChanged();
       }
       await _persist();
 
+      /// Resume where the user stopped. Reading progress is already persisted by
+      /// the reader under this synthetic gid, so the same cache entry is read
+      /// back here.
+      final String gid = localArchiveGid(filePath);
+      int startIndex = 0;
+      try {
+        final GalleryCache? cache = await Get.find<GalleryCacheController>()
+            .listenGalleryCache(gid, sync: false)
+            .first;
+        startIndex = cache?.lastIndex ?? 0;
+      } catch (e) {
+        logger.w('read local archive progress failed', error: e);
+      }
+      if (startIndex < 0 || startIndex >= pages.length) {
+        startIndex = 0;
+      }
+
       await NavigatorUtil.goGalleryViewPageLocalArchive(
-        0,
+        startIndex,
         pages,
-        localArchiveGid(filePath),
+        gid,
         sourcePath: filePath,
       );
     } catch (e, s) {
