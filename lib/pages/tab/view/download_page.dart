@@ -22,6 +22,7 @@ import 'package:eros_fe/store/db/entity/gallery_task.dart';
 import 'package:eros_fe/utils/liquid_glass.dart';
 import 'package:eros_fe/utils/logger.dart';
 import 'package:eros_fe/utils/share_service.dart';
+import 'package:eros_fe/utils/toast.dart';
 import 'package:eros_fe/widget/eh_svg_icon.dart';
 import 'package:eros_fe/widget/liquid_glass_popup.dart';
 import 'package:eros_fe/widget/liquid_glass_rail.dart';
@@ -372,6 +373,16 @@ class _DownloadTabState extends State<DownloadTab> {
             child: Text(
               '排序方式：${localController.sortMode.value.label}',
             ),
+          ),
+          CupertinoActionSheetAction(
+            onPressed: () async {
+              Navigator.of(popupContext).pop();
+              final int removed = await localController.pruneMissing();
+              showToast(
+                removed == 0 ? '没有失效的记录' : '已清理 $removed 条失效记录',
+              );
+            },
+            child: const Text('清理失效记录'),
           ),
           if (localController.allTags.isNotEmpty)
             CupertinoActionSheetAction(

@@ -501,21 +501,31 @@ class LocalArchiveController extends GetxController {
         if (!silent) {
           showToast('所选目录内没有找到 zip / cbz');
         }
+        // Nothing found at all: every leftover record lost its file too.
+        await pruneMissing();
       } else {
         _merge(found);
+
+        // Records whose file was deleted from disk would otherwise linger and
+        // keep emitting folder/tag filters forever: a scan only merges what it
+        // finds, it never removed anything.
+        final int pruned = await pruneMissing(
+          stillPresent: <String>{for (final LocalArchiveRecord r in found) r.path},
+          persist: false,
+        );
+        if (pruned > 0) {
+          logger.i('pruned $pruned missing local archives');
+        }
+
         await _persist();
 
         // Front-load cover extraction: the scan is a good moment to spend a few
         // seconds once, instead of stuttering on every later scroll.
         unawaited(warmCovers());
 
-        /// Drop a filter whose folder disappeared, otherwise the list would look
-        /// empty after a rescan.
-        if (selectedGroup.value.isNotEmpty &&
-            !groups.contains(selectedGroup.value)) {
-          selectedGroup.value = '';
-          await _persistSelectedGroup();
-        }
+        /// Drop filters whose folder or tag disappeared, otherwise the list would
+        /// look empty after a rescan.
+        await _sanitiseFilters();
 
         if (!silent) {
           showToast('找到 ${found.length} 个压缩包');
@@ -629,6 +639,59 @@ class LocalArchiveController extends GetxController {
     archives.removeWhere((LocalArchiveRecord r) => r.path == record.path);
     _markArchivesChanged();
     await _persist();
+    await _sanitiseFilters();
+  }
+
+  /// Drops records whose archive file no longer exists on disk.
+  ///
+  /// A scan only ever merged what it found, so archives deleted from disk kept
+  /// their records — and those records kept producing folder/tag chips that no
+  /// longer had any book behind them. [stillPresent] lets a scan skip the
+  /// existence check for paths it just discovered.
+  Future<int> pruneMissing({
+    Set<String>? stillPresent,
+    bool persist = true,
+  }) async {
+    final List<LocalArchiveRecord> missing = <LocalArchiveRecord>[];
+    for (final LocalArchiveRecord record in archives) {
+      if (stillPresent != null && stillPresent.contains(record.path)) {
+        continue;
+      }
+      final String filePath = safUriToFilePath(record.path) ?? record.path;
+      if (!File(filePath).existsSync()) {
+        missing.add(record);
+      }
+    }
+    if (missing.isEmpty) {
+      return 0;
+    }
+    for (final LocalArchiveRecord record in missing) {
+      archives.remove(record);
+      _coverFutures.remove(record.path);
+    }
+    _markArchivesChanged();
+    if (persist) {
+      await _persist();
+    }
+    await _sanitiseFilters();
+    return missing.length;
+  }
+
+  /// Clears filters that no longer match any archive.
+  ///
+  /// Folder and tag chips are derived from the records, so an empty folder never
+  /// gets a chip in the first place; this only drops a *selected* filter whose
+  /// value disappeared, which would otherwise leave an empty list behind.
+  Future<void> _sanitiseFilters() async {
+    if (selectedGroup.value.isNotEmpty &&
+        !groups.contains(selectedGroup.value)) {
+      selectedGroup.value = '';
+      await _persistSelectedGroup();
+    }
+    if (selectedTag.value.isNotEmpty && !allTags.contains(selectedTag.value)) {
+      selectedTag.value = '';
+      await _persistSetting(_selectedTagKey, '');
+    }
   }
 
   // ---------------------------------------------------------------------------
