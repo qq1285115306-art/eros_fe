@@ -1,0 +1,814 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - 'custom'
+    tags:
+      - 'v*'
+      - '!v*ios'
+      - '!v*apk'
+      - '!v*mac'
+      - '!v*win'
+      - '!v*.bot'
+      - '!v*.linux'
+  workflow_dispatch:
+    inputs:
+      android_all_abis:
+        description: 'Build all Android ABIs + universal APK (default: arm64-v8a only)'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  PACKAGE_NAME: Eros-FE
+  # Offset added to github.run_number for monotonic tag build numbers (> v1.11.2+571).
+  BUILD_NUMBER_OFFSET: '550'
+  FLUTTER_VERSION: '3.47.1'
+  FLUTTER_CHANNEL: 'stable'
+  # flutter/flutter#191575: windowing _Rect crashes during macOS AOT on 3.47.1.
+  # Return to the shared stable version once verified with a stable release that includes the fix.
+  MACOS_FLUTTER_COMMIT: 'a1a503eac850e6e3218c200a5eafc3d26ef4ed6f'
+  XCODE_PATH: /Applications/Xcode_27.1.app
+
+jobs:
+  Resolve_metadata:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      build_name: ${{ steps.meta.outputs.build_name }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      display_version: ${{ steps.meta.outputs.display_version }}
+      artifact_version: ${{ steps.meta.outputs.artifact_version }}
+      release_channel: ${{ steps.meta.outputs.release_channel }}
+      pubspec_version: ${{ steps.meta.outputs.pubspec_version }}
+      is_tag_release: ${{ steps.meta.outputs.is_tag_release }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      android_only_arm64: ${{ steps.meta.outputs.android_only_arm64 }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Checkout (shallow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify metadata resolver tests
+        shell: bash
+        run: python3 -m unittest scripts/test_resolve_release_metadata.py
+
+      - name: Resolve build metadata from Git ref & pubspec
+        id: meta
+        shell: bash
+        env:
+          INPUT_ANDROID_ALL_ABIS: ${{ inputs.android_all_abis }}
+        run: python3 scripts/resolve_release_metadata.py
+
+  Build:
+    name: Build (${{ matrix.target }})
+    needs: Resolve_metadata
+    permissions:
+      contents: read
+    env:
+      build_name: ${{ needs.Resolve_metadata.outputs.build_name }}
+      build_number: ${{ needs.Resolve_metadata.outputs.build_number }}
+      display_version: ${{ needs.Resolve_metadata.outputs.display_version }}
+      app_version: ${{ needs.Resolve_metadata.outputs.artifact_version }}
+      release_channel: ${{ needs.Resolve_metadata.outputs.release_channel }}
+      is_tag_release: ${{ needs.Resolve_metadata.outputs.is_tag_release }}
+      is_prerelease: ${{ needs.Resolve_metadata.outputs.is_prerelease }}
+      android_only_arm64: ${{ needs.Resolve_metadata.outputs.android_only_arm64 }}
+      build_date: ${{ needs.Resolve_metadata.outputs.build_date }}
+      short_sha: ${{ needs.Resolve_metadata.outputs.short_sha }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: android
+            os: ubuntu-latest
+          - target: ios
+            os: xcode-27
+          - target: macos
+            os: xcode-27
+          - target: windows
+            os: windows-2022
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: 'recursive'
+
+      - name: Log resolved build metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Artifact version: ${app_version} (display=${display_version}, channel=${release_channel}, build-name=${build_name}, build-number=${build_number}) | Tag release: ${is_tag_release} | Pre-release: ${is_prerelease} | Android arm64-only: ${android_only_arm64}"
+
+      - name: Prepare secretless fork config
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp lib/config/config.dart.sample lib/config/config.dart
+          if [ "${{ matrix.target }}" = "android" ]; then
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          config = {
+              "project_info": {"project_number": "123456789012", "project_id": "fork-ci-placeholder"},
+              "client": [{
+                  "client_info": {
+                      "mobilesdk_app_id": "1:123456789012:android:0000000000000000",
+                      "android_client_info": {"package_name": "com.honjow.fehviewer"}
+                  },
+                  "api_key": [{"current_key": "placeholder-not-a-real-api-key"}]
+              }],
+              "configuration_version": "1"
+          }
+          Path("android/app/google-services.json").write_text(json.dumps(config))
+          PY
+          fi
+          if [ "${{ matrix.target }}" = "ios" ] || [ "${{ matrix.target }}" = "macos" ]; then
+            echo "FLUTTER_XCODE_EXCLUDED_SOURCE_FILE_NAMES=GoogleService-Info.plist" >> "$GITHUB_ENV"
+          fi
+
+      - name: Select Xcode (Apple targets)
+        if: matrix.target == 'ios' || matrix.target == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "$XCODE_PATH"
+          xcodebuild -version
+
+      - name: Setup Java JDK (Android)
+        if: matrix.target == 'android'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Flutter (Android / iOS / Windows)
+        if: matrix.target != 'macos'
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          cache: true
+
+      - name: Cache pinned Flutter SDK (macOS)
+        if: matrix.target == 'macos'
+        id: cache_macos_flutter
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/flutter-sdk-macos
+          key: macos-flutter-sdk-${{ runner.arch }}-${{ env.MACOS_FLUTTER_COMMIT }}
+
+      - name: Install pinned Flutter SDK (macOS)
+        if: matrix.target == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_dir="$RUNNER_TEMP/flutter-sdk-macos"
+          if [ ! -x "$sdk_dir/bin/flutter" ]; then
+            rm -rf "$sdk_dir"
+            git init "$sdk_dir"
+            git -C "$sdk_dir" remote add origin https://github.com/flutter/flutter.git
+            git -C "$sdk_dir" fetch --depth=1 origin "$MACOS_FLUTTER_COMMIT"
+            git -C "$sdk_dir" checkout --detach FETCH_HEAD
+          fi
+          # Shallow detached clone has no tags, which makes Flutter report 0.0.0-unknown
+          # and fail pubspec.yaml's `flutter: '>=3.47.0'` check. Tag HEAD locally to match.
+          git -C "$sdk_dir" tag -f 3.51.0 HEAD
+          rm -f "$sdk_dir/bin/cache/flutter.version.json"
+          echo "$sdk_dir/bin" >> "$GITHUB_PATH"
+
+      - name: Configure Flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter --version
+          if [ "${{ matrix.target }}" = "ios" ] || [ "${{ matrix.target }}" = "macos" ]; then
+            flutter config --no-enable-swift-package-manager
+          fi
+
+      - name: Flutter pub get
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global core.longpaths true
+          flutter pub get --enforce-lockfile
+
+      - name: Run unit test (Linux)
+        if: matrix.target == 'android'
+        shell: bash
+        run: flutter test --no-pub test/download_file_path_test.dart
+
+      - name: Cache CocoaPods (Apple targets)
+        if: matrix.target == 'ios' || matrix.target == 'macos'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: cocoapods-${{ matrix.target }}-${{ matrix.target == 'ios' && hashFiles('ios/Podfile.lock') || hashFiles('macos/Podfile.lock') }}
+          restore-keys: |
+            cocoapods-${{ matrix.target }}-
+
+      - name: Pod install (Apple targets)
+        if: matrix.target == 'ios' || matrix.target == 'macos'
+        shell: bash
+        env:
+          POD_GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flutter precache --${{ matrix.target }}
+          cd "${{ matrix.target }}"
+          attempt=1
+          while [ "$attempt" -le 3 ]; do
+            # Pass read-only token via per-command env only (never written to ~/.gitconfig)
+            if GIT_TERMINAL_PROMPT=0 \
+               GIT_CONFIG_COUNT=1 \
+               GIT_CONFIG_KEY_0="url.https://x-access-token:${POD_GH_TOKEN}@github.com/.insteadOf" \
+               GIT_CONFIG_VALUE_0="https://github.com/" \
+               pod install; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "pod install failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep_sec=$((attempt * 15))
+            echo "pod install failed (attempt ${attempt}/3), retrying in ${sleep_sec}s..."
+            sleep "$sleep_sec"
+            attempt=$((attempt + 1))
+          done
+
+      - name: Fix system_network_proxy Windows registrant
+        if: matrix.target == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          reg="windows/flutter/generated_plugin_registrant.cc"
+          if grep -q 'system_network_proxy_windows/none.h' "$reg"; then
+            sed -i.bak 's|#include <system_network_proxy_windows/none.h>|#include <system_network_proxy_windows/system_network_proxy_windows_plugin.h>|' "$reg"
+            sed -i.bak 's/noneRegisterWithRegistrar/SystemNetworkProxyWindowsPluginRegisterWithRegistrar/' "$reg"
+            sed -i.bak 's/GetRegistrarForPlugin("none")/GetRegistrarForPlugin("SystemNetworkProxyWindowsPlugin")/' "$reg"
+            rm -f "${reg}.bak"
+          fi
+
+      # ---------- Android ----------
+      - name: Build Android APK(s)
+        if: matrix.target == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="build/ci-output"
+          mkdir -p "$out_dir"
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          test -x "$build_tools/aapt2"
+
+          verify_apk_version() {
+            local apk_path="$1"
+            local expected_code="$2"
+            local badging actual_name actual_code
+            badging="$("$build_tools/aapt2" dump badging "$apk_path" | head -n 1)"
+            actual_name="$(printf '%s' "$badging" | sed -nE "s/.*versionName='([^']+)'.*/\1/p")"
+            actual_code="$(printf '%s' "$badging" | sed -nE "s/.*versionCode='([^']+)'.*/\1/p")"
+            echo "APK $(basename "$apk_path") | versionName=${actual_name} (expected ${build_name}) | versionCode=${actual_code} (expected ${expected_code})"
+            test "$actual_name" = "${build_name}"
+            test "$actual_code" = "${expected_code}"
+          }
+
+          if [ "$is_tag_release" = "true" ]; then
+            # Tag release: build unsigned APKs here (zero secrets in build job);
+            # isolated Sign_and_publish job handles 16KB alignment + release signing.
+            # Note: build.gradle uses splits.abi (without --split-per-abi), so all 4 APKs carry versionCode=${build_number}.
+            ANDROID_UNSIGNED_RELEASE=true flutter build apk --release --no-pub \
+              --build-name="${build_name}" \
+              --build-number="${build_number}" \
+              --dart-define=APP_DISPLAY_VERSION="${display_version}" \
+              --dart-define=APP_CHANNEL="${release_channel}" \
+              --dart-define=APP_COMMIT_SHA="${short_sha}" \
+              --dart-define=APP_BUILD_DATE="${build_date}"
+            shopt -s nullglob
+            apks=(build/app/outputs/apk/release/*-release-unsigned.apk)
+            if [ ${#apks[@]} -ne 4 ]; then
+              echo "Expected 4 unsigned release APKs, found ${#apks[@]}:" >&2
+              ls -la build/app/outputs/apk/release/ >&2
+              exit 1
+            fi
+            for apk in "${apks[@]}"; do
+              verify_apk_version "$apk" "${build_number}"
+              cp "$apk" "$out_dir/"
+            done
+          elif [ "$android_only_arm64" = "true" ]; then
+            # Daily push preview: fast arm64-v8a debug-signed APK ready for direct install.
+            ANDROID_ONLY_ARM64=true flutter build apk --release --target-platform android-arm64 --no-pub \
+              --build-name="${build_name}" \
+              --build-number="${build_number}" \
+              --dart-define=APP_DISPLAY_VERSION="${display_version}" \
+              --dart-define=APP_CHANNEL="${release_channel}" \
+              --dart-define=APP_COMMIT_SHA="${short_sha}" \
+              --dart-define=APP_BUILD_DATE="${build_date}"
+            shopt -s nullglob
+            apks=(build/app/outputs/apk/release/*-release.apk)
+            if [ ${#apks[@]} -ne 1 ]; then
+              echo "Expected 1 arm64-v8a APK, found ${#apks[@]}:" >&2
+              ls -la build/app/outputs/apk/release/ >&2
+              exit 1
+            fi
+            verify_apk_version "${apks[0]}" "${build_number}"
+            "$build_tools/apksigner" verify --verbose "${apks[0]}"
+            target_name="${PACKAGE_NAME}_${app_version}-android-arm64-v8a-debug_${build_date}_ci${GITHUB_RUN_NUMBER}.apk"
+            cp "${apks[0]}" "${out_dir}/${target_name}"
+          else
+            # Manual workflow_dispatch with all ABIs (non-tag): debug-signed all 4 APKs.
+            flutter build apk --release --no-pub \
+              --build-name="${build_name}" \
+              --build-number="${build_number}" \
+              --dart-define=APP_DISPLAY_VERSION="${display_version}" \
+              --dart-define=APP_CHANNEL="${release_channel}" \
+              --dart-define=APP_COMMIT_SHA="${short_sha}" \
+              --dart-define=APP_BUILD_DATE="${build_date}"
+            shopt -s nullglob
+            apks=(build/app/outputs/apk/release/*-release.apk)
+            if [ ${#apks[@]} -ne 4 ]; then
+              echo "Expected 4 release APKs, found ${#apks[@]}:" >&2
+              ls -la build/app/outputs/apk/release/ >&2
+              exit 1
+            fi
+            for apk in "${apks[@]}"; do
+              base="$(basename "$apk")"
+              verify_apk_version "$apk" "${build_number}"
+              "$build_tools/apksigner" verify --verbose "$apk"
+              cp "$apk" "${out_dir}/${base%.apk}_${build_date}_ci${GITHUB_RUN_NUMBER}.apk"
+            done
+          fi
+          ls -lh "$out_dir"
+
+      # ---------- iOS ----------
+      - name: Build iOS unsigned IPA
+        if: matrix.target == 'ios'
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter build ios --release --no-codesign --no-pub \
+            --build-name="${build_name}" \
+            --build-number="${build_number}" \
+            --dart-define=APP_DISPLAY_VERSION="${display_version}" \
+            --dart-define=APP_CHANNEL="${release_channel}" \
+            --dart-define=APP_COMMIT_SHA="${short_sha}" \
+            --dart-define=APP_BUILD_DATE="${build_date}"
+          app_src=$(ls -d build/ios/iphoneos/*.app)
+          rm -f "$app_src/GoogleService-Info.plist" "$app_src/embedded.mobileprovision"
+          sh scripts/thin-payload.sh "$app_src"
+
+          out_dir="build/ci-output"
+          mkdir -p "$out_dir"
+          if [ "$is_tag_release" = "true" ]; then
+            ipa_name="${PACKAGE_NAME}_${app_version}-unsigned.ipa"
+          else
+            ipa_name="${PACKAGE_NAME}_${app_version}-unsigned_${build_date}_ci${GITHUB_RUN_NUMBER}.ipa"
+          fi
+
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          ditto "$app_src" "build/Payload/$(basename "$app_src")"
+          (
+            cd build
+            zip -qry9 "ci-output/${ipa_name}" Payload
+          )
+
+          app_dir=$(ls -d build/Payload/*.app)
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_dir/Info.plist")
+          short_ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_dir/Info.plist")
+          bundle_ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_dir/Info.plist")
+          echo "iOS App: $app_dir | Bundle ID: $bundle_id | Version: ${short_ver} (${bundle_ver})"
+          test "$bundle_id" = "cn.honjow.fehv"
+          test "$short_ver" = "${build_name}"
+          test "$bundle_ver" = "${build_number}"
+          test ! -e "$app_dir/GoogleService-Info.plist"
+          test ! -e "$app_dir/embedded.mobileprovision"
+          ipa_size=$(stat -f%z "${out_dir}/${ipa_name}")
+          if [ "$ipa_size" -lt 10000000 ]; then
+            echo "IPA too small: ${ipa_size} bytes" >&2
+            exit 1
+          fi
+          unzip -tq "${out_dir}/${ipa_name}"
+          ls -lh "${out_dir}/${ipa_name}"
+
+      # ---------- macOS ----------
+      - name: Import Developer ID signing certificate when configured
+        if: matrix.target == 'macos'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERTIFICATE_P12" ]; then
+            echo "Developer ID certificate is unset; the macOS build will use ad-hoc signing."
+            exit 0
+          fi
+          keychain_path="${RUNNER_TEMP}/eros-release.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          certificate_path="${RUNNER_TEMP}/developer-id.p12"
+          trap 'rm -f "$certificate_path"' EXIT
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$certificate_path"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$certificate_path" -k "$keychain_path" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$keychain_password" "$keychain_path"
+          security list-keychains -d user -s "$keychain_path"
+
+      - name: Build macOS ad-hoc DMG
+        if: matrix.target == 'macos'
+        shell: bash
+        env:
+          SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+          MACOS_NOTARY_PROFILE: ${{ vars.MACOS_NOTARY_PROFILE }}
+        run: |
+          set -euo pipefail
+          if [ -n "$SPARKLE_PUBLIC_ED_KEY" ] && [ -n "$SPARKLE_PRIVATE_KEY" ]; then
+            printf '\nSPARKLE_PUBLIC_ED_KEY = %s\n' "$SPARKLE_PUBLIC_ED_KEY" >> macos/Runner/Configs/AppInfo.xcconfig
+          fi
+          flutter build macos --release --no-pub \
+            --build-name="${build_name}" \
+            --build-number="${build_number}" \
+            --dart-define=APP_DISPLAY_VERSION="${display_version}" \
+            --dart-define=APP_CHANNEL="${release_channel}" \
+            --dart-define=APP_COMMIT_SHA="${short_sha}" \
+            --dart-define=APP_BUILD_DATE="${build_date}"
+          app_src="build/macos/Build/Products/Release/fehviewer.app"
+          test -d "$app_src"
+
+          staging="build/macos/dmg_staging"
+          rm -rf "$staging"
+          mkdir -p "$staging"
+          app_dst="${staging}/fehviewer.app"
+          ditto "$app_src" "$app_dst"
+
+          # Ensure encrypted GoogleService-Info.plist is never bundled
+          rm -f "$app_dst/Contents/Resources/GoogleService-Info.plist"
+          test -f "$app_dst/Contents/Resources/AppIcon.icns"
+          test -f "$app_dst/Contents/Resources/Assets.car"
+          mac_short_ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_dst/Contents/Info.plist")
+          mac_bundle_ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_dst/Contents/Info.plist")
+          echo "macOS App: $app_dst | Version: ${mac_short_ver} (${mac_bundle_ver})"
+          test "$mac_short_ver" = "${build_name}"
+          test "$mac_bundle_ver" = "${build_number}"
+
+          codesign --force --sign - --entitlements macos/Runner/Release.entitlements "$app_dst"
+          codesign --verify --deep --strict "$app_dst"
+
+          ln -s /Applications "${staging}/Applications"
+
+          out_dir="build/ci-output"
+          mkdir -p "$out_dir"
+          if [ "$is_tag_release" = "true" ]; then
+            dmg_name="${PACKAGE_NAME}_${app_version}-macos-adhoc.dmg"
+          else
+            dmg_name="${PACKAGE_NAME}_${app_version}-macos-adhoc_${build_date}_ci${GITHUB_RUN_NUMBER}.dmg"
+          fi
+          dmg_path="${out_dir}/${dmg_name}"
+          rm -f "$dmg_path"
+          hdiutil create -volname "Eros-FE" -srcfolder "$staging" -ov -format UDZO "$dmg_path"
+          hdiutil verify "$dmg_path"
+          scripts/sign_macos_release.sh "$app_dst" "$dmg_path"
+          ls -lh "$dmg_path"
+
+      - name: Build Sparkle update archive and signed appcast
+        if: matrix.target == 'macos' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SPARKLE_PRIVATE_KEY" ]; then
+            echo "SPARKLE_PRIVATE_KEY is unset. Building the existing ad-hoc DMG only."
+            exit 0
+          fi
+          if [ -z "$SPARKLE_PUBLIC_ED_KEY" ]; then
+            echo "Set repository variable SPARKLE_PUBLIC_ED_KEY to the public key for the signing secret." >&2
+            exit 1
+          fi
+          sparkle_archive="${RUNNER_TEMP}/Sparkle-2.9.6.tar.xz"
+          curl -fsSL --retry 3 \
+            https://github.com/sparkle-project/Sparkle/releases/download/2.9.6/Sparkle-2.9.6.tar.xz \
+            -o "$sparkle_archive"
+          echo "52bf9e88cdd972fc0c81501377a880e90d47031bd8ca5462488f843e2609e192  ${sparkle_archive}" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/sparkle-sdk"
+          tar -xf "$sparkle_archive" -C "${RUNNER_TEMP}/sparkle-sdk"
+          out_dir="build/ci-output"
+          package_output="${RUNNER_TEMP}/sparkle-output"
+          release_download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/"
+          SPARKLE_TOOLS="${RUNNER_TEMP}/sparkle-sdk/bin" \
+          SPARKLE_FEED_URL="$release_download_url" \
+            scripts/package_macos_sparkle.sh \
+              "build/macos/dmg_staging/fehviewer.app" \
+              "$app_version" "$package_output"
+          cp "$package_output/Eros-FE_${app_version}-macos.zip" "$out_dir/"
+          mv "$package_output/appcast.xml" "$out_dir/Eros-FE_${app_version}-macos-appcast.xml"
+
+      # ---------- Windows ----------
+      - name: Build Windows portable ZIP
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\bootstrap_velopack.ps1
+          dotnet tool install vpk --version 1.2.161 --tool-path "$env:RUNNER_TEMP\velopack-tools"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release --no-pub --build-name="$($env:build_name)" --build-number="$($env:build_number)" --dart-define=APP_DISPLAY_VERSION="$($env:display_version)" --dart-define=APP_CHANNEL="$($env:release_channel)" --dart-define=APP_COMMIT_SHA="$($env:short_sha)" --dart-define=APP_BUILD_DATE="$($env:build_date)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $srcDir = "build\windows\x64\runner\Release"
+          $destDir = "build\windows\$($env:PACKAGE_NAME)"
+          $outDir = "build\ci-output"
+          if (Test-Path $destDir) { Remove-Item -Recurse -Force $destDir }
+          New-Item -Path $destDir -ItemType Directory -Force | Out-Null
+          New-Item -Path $outDir -ItemType Directory -Force | Out-Null
+
+          Copy-Item "$srcDir\*" -Destination $destDir -Recurse -Force
+          Copy-Item -Filter "*.dll" -Path "windows\*" -Destination $destDir -Force
+
+          # Bundle MSVC CRT DLLs when present on runner so portable ZIP runs on clean Windows hosts
+          $vcRedistRoots = @(
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Redist\MSVC"
+          )
+          foreach ($root in $vcRedistRoots) {
+            if (Test-Path $root) {
+              $crtDir = Get-ChildItem -Path $root -Directory |
+                Sort-Object Name -Descending |
+                ForEach-Object { Join-Path $_.FullName "x64\Microsoft.VC143.CRT" } |
+                Where-Object { Test-Path $_ } |
+                Select-Object -First 1
+              if ($crtDir) {
+                foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+                  $dllPath = Join-Path $crtDir $dll
+                  if (Test-Path $dllPath) {
+                    Copy-Item $dllPath -Destination $destDir -Force
+                  }
+                }
+                break
+              }
+            }
+          }
+
+          if (-not (Test-Path (Join-Path $destDir "fehviewer.exe"))) {
+            throw "fehviewer.exe missing from staging directory"
+          }
+          if (-not (Test-Path (Join-Path $destDir "sqlite3.dll"))) {
+            throw "sqlite3.dll missing from staging directory"
+          }
+
+          if ($env:is_tag_release -eq "true") {
+            $zipName = "$($env:PACKAGE_NAME)_$($env:app_version)-windows-x64-portable.zip"
+          } else {
+            $zipName = "$($env:PACKAGE_NAME)_$($env:app_version)-windows-x64-portable_$($env:build_date)_ci$($env:GITHUB_RUN_NUMBER).zip"
+          }
+          .\scripts\package_windows.ps1 -PackageDirectory $destDir -OutputDirectory $outDir `
+            -DisplayVersion $env:display_version -BuildNumber ([int]$env:build_number) `
+            -PortableZipName $zipName `
+            -VpkPath "$env:RUNNER_TEMP\velopack-tools\vpk.exe"
+          $zipPath = Join-Path $outDir $zipName
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Upload single-file Artifact (raw, no outer zip)
+        if: matrix.target != 'android' || env.android_only_arm64 == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: |
+            build/ci-output/*.ipa
+            build/ci-output/*.dmg
+            build/ci-output/*-portable*.zip
+            build/ci-output/*.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: ${{ env.is_tag_release == 'true' && 7 || 14 }}
+
+      - name: Upload desktop update feed and archive
+        if: matrix.target == 'windows' || (matrix.target == 'macos' && hashFiles('build/ci-output/*-macos-appcast.xml') != '')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-${{ matrix.target }}
+          path: |
+            build/ci-output/*-macos.zip
+            build/ci-output/*-macos-appcast.xml
+            build/ci-output/*-full.nupkg
+            build/ci-output/releases.win-x64.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload multi-file Android Artifacts
+        if: matrix.target == 'android' && env.android_only_arm64 != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.is_tag_release == 'true' && 'release-android' || format('preview-android-all-ci{0}', github.run_number) }}
+          path: build/ci-output/*
+          archive: true
+          if-no-files-found: error
+          retention-days: ${{ env.is_tag_release == 'true' && 7 || 14 }}
+          compression-level: 0
+
+  Sign_and_publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    name: Sign Android & Publish Release
+    needs: [Resolve_metadata, Build]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      build_name: ${{ needs.Resolve_metadata.outputs.build_name }}
+      build_number: ${{ needs.Resolve_metadata.outputs.build_number }}
+      app_version: ${{ needs.Resolve_metadata.outputs.artifact_version }}
+      is_prerelease: ${{ needs.Resolve_metadata.outputs.is_prerelease }}
+    steps:
+      - name: Checkout (shallow, for changelog only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Java JDK (for apksigner)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Download unsigned Android APK bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-android
+          path: /tmp/release-artifacts/release-android
+
+      - name: Download raw iOS / macOS / Windows artifacts (no auto-decompress)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: 'Eros-FE_*'
+          path: /tmp/release-artifacts/single
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Download desktop update feeds and archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: update-*
+          path: /tmp/release-artifacts/single
+          merge-multiple: true
+
+      - name: Sign & 16KB-align Android APKs (isolated from build tools)
+        shell: bash
+        env:
+          ENCODED_KEYSTORE: ${{ secrets.ENCODED_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in ENCODED_KEYSTORE KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "Missing required release environment secret: ${var}" >&2
+              exit 1
+            fi
+          done
+
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          test -x "$build_tools/aapt2"
+          ks_file="$(mktemp /tmp/android-signing-XXXXXX.p12)"
+          chmod 600 "$ks_file"
+          cleanup() {
+            if [ -f "$ks_file" ]; then
+              shred -u "$ks_file" 2>/dev/null || rm -f "$ks_file"
+            fi
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$ENCODED_KEYSTORE" | base64 -d > "$ks_file"
+          test -s "$ks_file"
+
+          stage_dir="/tmp/release-final"
+          mkdir -p "$stage_dir"
+
+          shopt -s nullglob
+          unsigned_apks=(/tmp/release-artifacts/release-android/*-release-unsigned.apk)
+          if [ ${#unsigned_apks[@]} -ne 4 ]; then
+            echo "Expected 4 unsigned APKs, found ${#unsigned_apks[@]}" >&2
+            ls -la /tmp/release-artifacts/release-android/ >&2
+            exit 1
+          fi
+
+          for unsigned_apk in "${unsigned_apks[@]}"; do
+            base="$(basename "$unsigned_apk")"
+            case "$base" in
+              *-arm64-v8a-release-unsigned.apk)   abi="arm64-v8a" ;;
+              *-armeabi-v7a-release-unsigned.apk) abi="armeabi-v7a" ;;
+              *-x86_64-release-unsigned.apk)      abi="x86_64" ;;
+              *-universal-release-unsigned.apk)   abi="universal" ;;
+              *)
+                echo "Unexpected APK filename: $base" >&2
+                exit 1
+                ;;
+            esac
+            aligned_apk="/tmp/${abi}-aligned.apk"
+            signed_apk="${stage_dir}/${PACKAGE_NAME}_${app_version}-android-${abi}-signed.apk"
+
+            "$build_tools/zipalign" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
+            "$build_tools/apksigner" sign \
+              --ks "$ks_file" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD \
+              --key-pass env:KEY_PASSWORD \
+              --out "$signed_apk" \
+              "$aligned_apk"
+            rm -f "$aligned_apk"
+
+            "$build_tools/zipalign" -c -P 16 4 "$signed_apk"
+            "$build_tools/apksigner" verify --verbose --print-certs "$signed_apk"
+
+            badging="$("$build_tools/aapt2" dump badging "$signed_apk" | head -n 1)"
+            actual_name="$(printf '%s' "$badging" | sed -nE "s/.*versionName='([^']+)'.*/\1/p")"
+            actual_code="$(printf '%s' "$badging" | sed -nE "s/.*versionCode='([^']+)'.*/\1/p")"
+            echo "Signed APK $(basename "$signed_apk") | versionName=${actual_name} | versionCode=${actual_code}"
+            test "$actual_name" = "${build_name}"
+            test "$actual_code" = "${build_number}"
+          done
+
+          # Copy iOS, macOS, and Windows raw release artifacts into final staging directory
+          find /tmp/release-artifacts/single -type f \( -name '*.ipa' -o -name '*.dmg' -o -name '*.zip' -o -name '*-macos-appcast.xml' -o -name '*.nupkg' -o -name 'releases.win-x64.json' \) -exec cp {} "$stage_dir/" \;
+          if [ -f "$stage_dir/Eros-FE_${app_version}-macos-appcast.xml" ]; then
+            mv "$stage_dir/Eros-FE_${app_version}-macos-appcast.xml" "$stage_dir/appcast.xml"
+          fi
+
+          # Generate SHA-256 checksums for all release assets
+          (
+            cd "$stage_dir"
+            checksum_files=( *.apk *.ipa *.dmg *.zip *.nupkg releases.win-x64.json )
+            if [ -f appcast.xml ]; then checksum_files+=(appcast.xml); fi
+            sha256sum "${checksum_files[@]}" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          ls -lh "$stage_dir"
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          stage_dir="/tmp/release-final"
+
+          shopt -s nullglob
+          assets=("$stage_dir"/*.apk "$stage_dir"/*.ipa "$stage_dir"/*.dmg "$stage_dir"/*.zip "$stage_dir"/*.nupkg "$stage_dir"/releases.win-x64.json "$stage_dir"/SHA256SUMS.txt)
+          # Without Sparkle signing keys, neither *-macos.zip nor appcast.xml is generated:
+          # 4 APKs + 1 IPA + 1 DMG + 1 Windows portable ZIP + 1 full nupkg + 1 win feed JSON + SHA256SUMS.txt = 10.
+          expected_assets=10
+          if [ -f "$stage_dir/appcast.xml" ]; then
+            assets+=("$stage_dir/appcast.xml")
+            # Sparkle adds both *-macos.zip (matched by *.zip above) and appcast.xml.
+            expected_assets=12
+          fi
+          if [ ${#assets[@]} -ne "$expected_assets" ]; then
+            echo "Expected ${expected_assets} release assets, found ${#assets[@]}" >&2
+            printf '%s\n' "${assets[@]}" >&2
+            exit 1
+          fi
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; uploading/replacing assets only (preserving body)."
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            create_args=("$tag" "${assets[@]}" --title "${PACKAGE_NAME} ${tag}")
+
+            if [ -f "changelog/${tag}.md" ]; then
+              create_args+=(--notes-file "changelog/${tag}.md")
+            elif [ "$is_prerelease" = "false" ] && [ -f "changelog/v${app_version}.md" ]; then
+              create_args+=(--notes-file "changelog/v${app_version}.md")
+            elif [ "$is_prerelease" = "false" ] && [ -f "changelog/v${build_name}.md" ]; then
+              create_args+=(--notes-file "changelog/v${build_name}.md")
+            else
+              create_args+=(--generate-notes)
+            fi
+
+            if [ "$is_prerelease" = "true" ]; then
+              # Nightly / pre-release tags publish immediately as Pre-release (will not become Latest)
+              create_args+=(--prerelease)
+            else
+              # Stable tags create a Draft Release for final release-note review before clicking Publish
+              create_args+=(--draft)
+            fi
+
+            gh release create "${create_args[@]}"
+          fi
