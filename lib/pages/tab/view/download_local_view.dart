@@ -35,7 +35,7 @@ class _GroupChipHeader extends SliverPersistentHeaderDelegate {
   final Widget child;
   final Color background;
 
-  static const double _height = 42;
+  static const double _height = 46;
 
   @override
   double get minExtent => _height;
@@ -117,7 +117,7 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
                   delegate: _GroupChipHeader(
                     background:
                         CupertinoTheme.of(context).scaffoldBackgroundColor,
-                    child: _buildGroupChips(context),
+                    child: _buildFilterBar(context, items.length),
                   ),
                 ),
               if (controller.opening.value)
@@ -154,56 +154,212 @@ class _DownloadLocalViewState extends State<DownloadLocalView>
     );
   }
 
-  /// Folder filter row: "全部" plus one chip per subfolder of the scanned
-  /// directories, so magazines and their year ranges can be browsed apart.
-  Widget _buildGroupChips(BuildContext context) {
+  /// Filter bar, in the same position the chip row used to occupy.
+  ///
+  /// The category selector opens a sheet listing every folder (with its book
+  /// count) instead of a horizontally scrolling chip row, so a library with
+  /// dozens of categories stays one tap away and the selected one is always
+  /// visible.
+  Widget _buildFilterBar(BuildContext context, int itemCount) {
     final String selected = controller.selectedGroup.value;
+    final String tag = controller.selectedTag.value;
+    final CupertinoThemeData theme = CupertinoTheme.of(context);
+    final Color accent = theme.primaryColor;
     return SizedBox(
-      height: 42,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
-        children: <Widget>[
-          if (controller.selectedTag.value.isNotEmpty)
-            _buildGroupChip(
-              context,
-              '标签：${controller.selectedTag.value} ✕',
-              true,
-              () => controller.selectTag(''),
-            ),
-          _buildGroupChip(
-            context,
-            '全部',
-            selected.isEmpty,
-            () => controller.selectGroup(''),
-          ),
-          for (final String group in controller.groups)
-            _buildGroupChip(
-              context,
-              group,
-              selected == group,
-              () => controller.selectGroup(group),
-            ),
-          if (controller.warmingCovers.value)
-            Padding(
-              padding: const EdgeInsets.only(left: 4, right: 6),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  const CupertinoActivityIndicator(radius: 6),
-                  const SizedBox(width: 6),
-                  Text(
-                    '生成封面中',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: CupertinoColors.systemGrey.resolveFrom(context),
-                    ),
+      height: 44,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 5, 10, 4),
+        child: Row(
+          children: <Widget>[
+            Expanded(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _showGroupSheet(context),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  decoration: BoxDecoration(
+                    color: ehTheme.palette.fill.resolveFrom(context),
+                    borderRadius: BorderRadius.circular(10),
                   ),
-                ],
+                  child: Row(
+                    children: <Widget>[
+                      Icon(CupertinoIcons.folder, size: 15, color: accent),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          selected.isEmpty ? '全部分类' : selected,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: ehTheme.palette.text1.resolveFrom(context),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '$itemCount 本',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: ehTheme.palette.text3.resolveFrom(context),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        CupertinoIcons.chevron_down,
+                        size: 13,
+                        color: ehTheme.palette.text3.resolveFrom(context),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
-        ],
+            if (tag.isNotEmpty) ...<Widget>[
+              const SizedBox(width: 8),
+              _buildGroupChip(
+                context,
+                '标签：$tag ✕',
+                true,
+                () => controller.selectTag(''),
+              ),
+            ],
+            if (controller.warmingCovers.value) ...<Widget>[
+              const SizedBox(width: 8),
+              const CupertinoActivityIndicator(radius: 6),
+            ],
+          ],
+        ),
       ),
+    );
+  }
+
+  /// Category picker sheet: every folder from the scan, with its book count.
+  Future<void> _showGroupSheet(BuildContext context) async {
+    final String selected = controller.selectedGroup.value;
+    final List<LocalArchiveRecord> all = controller.archives;
+    final Map<String, int> counts = <String, int>{'': 0};
+    for (final LocalArchiveRecord record in all) {
+      if (record.group.isEmpty) {
+        counts[''] = (counts[''] ?? 0) + 1;
+      } else {
+        counts[record.group] = (counts[record.group] ?? 0) + 1;
+      }
+    }
+    final List<String> options = <String>['', ...controller.groups];
+
+    await showCupertinoModalPopup<void>(
+      context: context,
+      builder: (BuildContext sheetContext) {
+        final CupertinoThemeData theme = CupertinoTheme.of(sheetContext);
+        final Color accent = theme.primaryColor;
+        final Color bg = theme.scaffoldBackgroundColor;
+        final double maxHeight =
+            MediaQuery.of(sheetContext).size.height * 0.62 < 560
+            ? MediaQuery.of(sheetContext).size.height * 0.62
+            : 560;
+        return Container(
+          height: maxHeight,
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: const BorderRadius.vertical(
+              top: Radius.circular(14),
+            ),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              children: <Widget>[
+                const SizedBox(height: 8),
+                Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: CupertinoColors.systemGrey4.resolveFrom(sheetContext),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                  child: Row(
+                    children: <Widget>[
+                      const SizedBox(width: 56),
+                      Expanded(
+                        child: Text(
+                          '选择分类',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: theme.textTheme.textStyle.color,
+                          ),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 56,
+                        child: CupertinoButton(
+                          padding: EdgeInsets.zero,
+                          onPressed: () => Navigator.of(sheetContext).pop(),
+                          child: const Text('取消', style: TextStyle(fontSize: 14)),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    children: <Widget>[
+                      for (final String value in options)
+                        CupertinoListTile(
+                          title: Text(
+                            value.isEmpty ? '全部分类' : value,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: value == selected
+                                  ? FontWeight.w600
+                                  : FontWeight.normal,
+                              color: value == selected
+                                  ? accent
+                                  : ehTheme.palette.text1.resolveFrom(sheetContext),
+                            ),
+                          ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Text(
+                                '${counts[value] ?? 0} 本',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: ehTheme.palette.text3
+                                      .resolveFrom(sheetContext),
+                                ),
+                              ),
+                              if (value == selected) ...<Widget>[
+                                const SizedBox(width: 8),
+                                Icon(
+                                  CupertinoIcons.checkmark_alt,
+                                  size: 18,
+                                  color: accent,
+                                ),
+                              ],
+                            ],
+                          ),
+                          onTap: () {
+                            Navigator.of(sheetContext).pop();
+                            controller.selectGroup(value);
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
