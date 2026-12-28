@@ -111,7 +111,16 @@ Future<ImageTranslateService> registerImageTranslateHost({
     detector = CoreMlDetectorOgkalu(port: resolvedCoreMl, assets: modelAssets);
     ocr = CoreMlOcrMangaOcr(port: resolvedCoreMl, assets: modelAssets);
   } else {
-    final resolvedOrt = ortPort ?? FlutterOnnxRuntimePort();
+    // On-device detection/OCR runs on CPU (the int8 models are forced to the
+    // CPU execution provider). The default of 2 intra-op threads leaves most of
+    // a modern phone's performance cores idle; 4 threads speeds up the ViT
+    // encoder and the autoregressive OCR decoder noticeably.
+    final resolvedOrt =
+        ortPort ??
+        FlutterOnnxRuntimePort(
+          intraOpNumThreads: 4,
+          interOpNumThreads: 1,
+        );
     detector = DetectorOgkalu(ortPort: resolvedOrt, assets: modelAssets);
     ocr = OcrMangaOcr(ortPort: resolvedOrt, assets: modelAssets);
   }
@@ -120,7 +129,10 @@ Future<ImageTranslateService> registerImageTranslateHost({
     nativeBridge: resolvedBridge,
     secretStore: resolvedSecretStore,
   );
-  final lanes = TranslateLanePool();
+  // Let a prefetch page's detection/OCR run alongside the visible page instead
+  // of queueing behind it: the model lane is the slowest stage, and a queued
+  // visible page used to wait for a running prefetch job to finish.
+  final lanes = TranslateLanePool(modelConcurrency: 2);
   final scheduler = TranslateScheduler(
     lanes: lanes,
     repository: repository,
